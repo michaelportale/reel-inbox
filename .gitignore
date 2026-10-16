@@ -1,0 +1,52 @@
+# Local runtime and Python artifacts
+.venv/
+.work/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+
+# Personal settings and authentication material
+.claude/settings.local.json
+.env
+.env.*
+.mcp.json
+cookies*.txt
+*.pem
+*.key
+
+# Private workspace instructions, requirements, and implementation history
+/AGENTS.md
+/CLAUDE.md
+/PRD.md
+/docs/superpowers/
+/.superpowers/
+
+# Personal capture and review data (wherever stored)
+inbox.md
+digest.md
+profile.md
+notes/
+transcripts/
+media/
+models/
+*transcript*.json
+url-cache.json
+manifest-*.json
+triage-*.json
+
+# Model weights and downloaded media
+*.safetensors
+*.npz
+*.pt
+*.pth
+*.gguf
+*.mp4
+*.webm
+*.mkv
+*.mp3
+*.wav
+*.m4a
+*.jpg
+*.jpeg
+*.png

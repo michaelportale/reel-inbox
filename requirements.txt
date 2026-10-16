@@ -1,0 +1,5 @@
+# Direct dependencies verified on pyenv Python 3.12.15 / Apple Silicon.
+# Full installed dependency snapshot: .work/setup/installed-packages.txt (local).
+yt-dlp==2026.8.19
+mlx-whisper==0.4.3
+PyYAML==6.0.3
