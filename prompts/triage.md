@@ -26,7 +26,7 @@ The digest list has at most three distinct eligible items, each with `source_id`
 - `ready` or `partial` preparation means evidence is available, not that triage has finished. Reuse prepared assets on a later run if writing was interrupted.
 - Temporary offline, timeout, rate-limit, expired login, pending sync and unqualified extraction failures stay queued. No blocked note and no processed marker. A timeout does not prove source failure.
 - Stop on network loss, rate limits or login errors, leaving unattempted sources queued. On expired authentication say exactly: **Re-login to the dedicated profile; affected links remain queued.** Respect any known retry-after timestamp on the next requested run.
-- A confirmed carousel is `blocked` / `not-video`; it is outside this video MVP, not a retrieval failure. Offer screenshots as an optional user-supplied alternative, never silently add image downloading.
+- Image/mixed carousels remain unsupported while complete public inventory retrieval is gated. Existing confirmed carousel notes remain `blocked` / `not-video`; do not reopen them automatically. A login failure during feasibility stays a temporary access blocker, not a new content verdict. Screenshots are optional; no image/OCR pipeline is enabled yet.
 - Confirmed removed/private/unresolvable outcomes require positive evidence. A generic extractor message is insufficient.
 - `retrieval-failed` is allowed only after the script records three qualifying ambiguous failures on separate runs. Explain: “Retrieval repeatedly failed; this is not a verdict on the content.” Do not retry within a run. Explicit reopening resets the allowance and preserves human decisions.
 
@@ -86,7 +86,11 @@ Refresh only after relevant note writes succeed. A digest may contain **zero to 
 - `new` items may surface in at most two distinct ISO weeks. Use the America/New_York calendar date; early January may belong to the preceding ISO year. Same-week regeneration does not add another appearance. Use `digest_eligible` and `record_digest_week`; preserve all prior history. Beyond two weeks, count unreviewed without resurfacing unless asked.
 - Write the week's history into source notes before publishing the digest. If a note conflicts, exclude it from this regeneration and report it. An interrupted run can safely regenerate within the same week.
 - Count kept-pending only when review=keep, acted_on is empty, reference_only=false and status is not blocked. Use `kept_pending`.
-- Report waiting/deferred with reasons, source-level blocked, and not-video separately. Show this-run outcomes and cumulative carousel count/share among unique classified sources. Avoid counting URL aliases twice. Prepared evidence awaiting a note is not a completed useful note.
+- Report waiting/deferred with reasons, source-level blocked, and not-video separately. Show this-run outcomes and cumulative carousel/mixed count among sources with explicit known media kind (`carousel_share_known_media`); report unknown legacy types separately. The older `carousel_share` field is a compatibility metric based on terminal unsupported outcomes, not the authoritative media-kind share. Avoid counting URL aliases twice. Prepared evidence awaiting a note is not a completed useful note.
 - After ordinary use, a substantial carousel share (roughly one third) makes image support the next scope discussion before scheduling or another platform. A few synthetic tests do not establish that usage pattern.
 
 Processing stays on demand. Do not create a service, background agent, processing schedule, remote repository or automatic cleanup policy.
+
+## TikTok evidence
+
+TikTok videos follow the same evidence, note, verification and digest rules as Instagram videos. Preserve app-share URLs in source_urls and numeric tiktok-ID identities. Do not infer successful extraction from resolving a short link alone. Review both transcripts and relevant frames: exact repository names/URLs often appear briefly between sampled frames. Additional frames may be extracted from already downloaded media without another network request. A synthetic test pass is not evidence for a source note.

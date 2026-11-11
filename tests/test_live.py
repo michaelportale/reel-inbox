@@ -34,10 +34,10 @@ class AdapterTests(unittest.TestCase):
                 if cmd[0] == 'ffmpeg':
                     Path(cmd[-1]).write_bytes(b'frame')
                 return subprocess.CompletedProcess(cmd, 0, '', '')
-            with patch.object(first, '_metadata', return_value={'id': 'A', 'formats': [{}]}), patch('process.subprocess.run', side_effect=command):
+            with patch.object(first, '_metadata', return_value={'id': 'A', 'formats': [{}]}), patch('process.bounded_run', side_effect=command):
                 self.assertEqual(first.prepare(c)['kind'], 'local-transcription-error')
             first.run_id = 'run2'
-            with patch.object(first, '_metadata', side_effect=AssertionError('metadata must be reused')), patch('process.subprocess.run', side_effect=command):
+            with patch.object(first, '_metadata', side_effect=AssertionError('metadata must be reused')), patch('process.bounded_run', side_effect=command):
                 self.assertEqual(first.prepare(c)['kind'], 'ready')
             self.assertEqual(sum('--load-info-json' in cmd for cmd in calls), 1)
 
@@ -47,7 +47,7 @@ class AdapterTests(unittest.TestCase):
             c = {'source_id': 'instagram-A', 'retrieval_url': 'https://instagram.com/reel/A/'}
             for run in ('run1', 'run2'):
                 adapter = p.PublicInstagramAdapter(root, root/'model', run)
-                with patch.object(adapter, '_metadata', return_value={'id': 'A'}) as metadata, patch('process.subprocess.run', return_value=subprocess.CompletedProcess([], 1, '', 'HTTP Error 403')):
+                with patch.object(adapter, '_metadata', return_value={'id': 'A'}) as metadata, patch('process.bounded_run', return_value=subprocess.CompletedProcess([], 1, '', 'HTTP Error 403')):
                     self.assertEqual(adapter.prepare(c)['kind'], 'ambiguous')
                     metadata.assert_called_once()
             self.assertTrue((root/'assets/instagram-A/run1/metadata.json').exists())
@@ -83,7 +83,7 @@ class AdapterTests(unittest.TestCase):
     def test_unsupported_host_never_invokes_a_downloader(self):
         with tempfile.TemporaryDirectory() as td:
             a = p.PublicInstagramAdapter(Path(td), Path(td)/'model', 'run')
-            with patch('process.subprocess.run', side_effect=AssertionError('network forbidden')):
+            with patch('process.bounded_run', side_effect=AssertionError('network forbidden')):
                 result = a.resolve({'original_url': 'https://example.com/test'})
             self.assertEqual(result['kind'], 'unsupported-platform')
 
@@ -100,7 +100,7 @@ class AdapterTests(unittest.TestCase):
     def test_timeout_is_deferred_and_does_not_leak_output(self):
         with tempfile.TemporaryDirectory() as td:
             a = p.PublicInstagramAdapter(Path(td), Path(td)/'model', 'run')
-            with patch('process.subprocess.run', side_effect=subprocess.TimeoutExpired('cmd', 10)):
+            with patch('process.bounded_run', side_effect=subprocess.TimeoutExpired('cmd', 10)):
                 result = a.resolve({'original_url': 'https://www.instagram.com/share/ABC/'})
             self.assertEqual(result['kind'], 'timeout')
 
@@ -114,10 +114,10 @@ class AdapterTests(unittest.TestCase):
             receipt.parent.mkdir(parents=True)
             receipt.write_text(json.dumps(data))
             a = p.PublicInstagramAdapter(root, root/'model', 'run')
-            with patch('process.subprocess.run', side_effect=AssertionError('must reuse')):
+            with patch('process.bounded_run', side_effect=AssertionError('must reuse')):
                 self.assertEqual(a.prepare({'source_id': 'instagram-A'}), data)
             transcript.rename(root/'retained.json')
-            with patch('process.subprocess.run', side_effect=AssertionError('must not refetch missing evidence')):
+            with patch('process.bounded_run', side_effect=AssertionError('must not refetch missing evidence')):
                 self.assertEqual(a.prepare({'source_id': 'instagram-A'})['kind'], 'local-assets-unavailable')
 
 

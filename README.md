@@ -1,6 +1,6 @@
 # ReelInbox
 
-An on-demand Instagram-to-Markdown workflow for a local Obsidian vault.
+An on-demand Instagram/TikTok-to-Markdown workflow for a local Obsidian vault.
 
 An iOS Shortcut appends a timestamp and original URL to an inbox. A Python script prepares media, local transcripts and timestamped frames. An interactive agent reviews that evidence and publishes source notes plus a digest of at most three items.
 
@@ -33,4 +33,4 @@ Local transcription does not imply local triage: evidence supplied to an interac
 - Preserve human review fields, next actions and notes; reject observed write conflicts.
 - Record digest history in source notes. A new item can appear in two distinct weekly digests; same-week regeneration is idempotent.
 
-The current adapter uses public Instagram retrieval without browser cookies. Image/mixed carousels are unsupported. Transcription and sampled frames require review: names can be wrong and brief text can be missed. Conflict checks reduce overwrites but are not an iCloud transaction guarantee.
+Public Instagram videos and opt-in TikTok videos use the same local preparation pipeline without browser cookies. TikTok accepts canonical video URLs and guarded app share links; enable it with `"tiktok_enabled": true` in local configuration after a live smoke check. Image/mixed carousels remain unsupported: public carousel feasibility encountered a login redirect, so the planned image/OCR pipeline is not enabled. Transcription and sampled frames require review: names can be wrong and brief text can be missed. Conflict checks reduce overwrites but are not an iCloud transaction guarantee.

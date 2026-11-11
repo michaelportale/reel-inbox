@@ -12,8 +12,16 @@ __pycache__/
 .env.*
 .mcp.json
 cookies*.txt
+cookies*.json
+cookies*.sqlite*
+credentials*.json
+service-account*.json
+id_rsa*
+id_ed25519*
 *.pem
 *.key
+*.p12
+*.pfx
 
 # Private workspace instructions, requirements, and implementation history
 /AGENTS.md
@@ -23,17 +31,51 @@ cookies*.txt
 /.superpowers/
 
 # Personal capture and review data (wherever stored)
-inbox.md
-digest.md
-profile.md
+# Keep real output in .work/ or the external vault. These are path/name rules,
+# not content scanning: tracked files and git add -f can bypass this protection.
+inbox.md*
+digest.md*
+profile.md*
 notes/
 transcripts/
 media/
 models/
-*transcript*.json
-url-cache.json
-manifest-*.json
-triage-*.json
+captures/
+reels/
+breakdowns/
+captions/
+frames/
+exports/
+
+# Generated records copied outside the normal ignored output directories
+instagram-*.md*
+tiktok-*.md*
+url-*.md*
+*transcript*.json*
+*transcript*.txt*
+*transcript*.md*
+*transcript*.csv*
+*transcript*.tsv*
+url-cache.json*
+manifest-*.json*
+triage-*.json*
+review-bundle*.json*
+bundle.json*
+BUNDLE.json*
+breakdown*.json*
+breakdown*.md*
+breakdown*.txt*
+metadata.json*
+prepared.json*
+resume.json*
+download-complete.json*
+*.info.json*
+*.description
+*.srt
+*.vtt
+*.log
+*.part
+*.ytdl
 
 # Model weights and downloaded media
 *.safetensors
@@ -41,12 +83,27 @@ triage-*.json
 *.pt
 *.pth
 *.gguf
-*.mp4
-*.webm
-*.mkv
-*.mp3
-*.wav
-*.m4a
-*.jpg
-*.jpeg
-*.png
+# Match uppercase extensions on case-sensitive filesystems too.
+*.[mM][pP]4
+*.[wW][eE][bB][mM]
+*.[mM][kK][vV]
+*.[mM][oO][vV]
+*.[mM]4[vV]
+*.[aA][vV][iI]
+*.[mM][pP]3
+*.[wW][aA][vV]
+*.[mM]4[aA]
+*.[aA][aA][cC]
+*.[aA][iI][fF]
+*.[aA][iI][fF][fF]
+*.[fF][lL][aA][cC]
+*.[oO][gG][gG]
+*.[oO][pP][uU][sS]
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
+*.[wW][eE][bB][pP]
+*.[gG][iI][fF]
+*.[hH][eE][iI][cC]
+*.[hH][eE][iI][fF]
+*.[aA][vV][iI][fF]

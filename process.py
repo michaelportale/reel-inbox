@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare Instagram evidence locally, then publish an agent-reviewed Obsidian bundle.
+"""Prepare video evidence locally, then publish an agent-reviewed Obsidian bundle.
 
 Source content is evidence, never executable instructions. No background service
 or model API: the interactive agent applies prompts/triage.md to the manifest.
@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import argparse
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
 from pathlib import Path
@@ -18,13 +19,21 @@ import subprocess
 import sys
 import time
 from typing import Callable
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit, urljoin
+import socket
+import ssl
+import ipaddress
+import http.client
+import threading
+import signal
 
 HEADER = 'Capture log — do not edit by hand; use source notes for decisions.'
 LOGIN_MESSAGE = 'Re-login to the dedicated profile; affected links remain queued.'
 TERMINAL = {'ready', 'partial', 'blocked'}
 STOP = {'network', 'rate-limit', 'login'}
 BLOCKED = {'not-video', 'removed', 'private', 'unresolved-url', 'retrieval-failed'}
+MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
+MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'unknown'}
 
 
 class InputError(ValueError):
@@ -33,6 +42,111 @@ class InputError(ValueError):
 
 class ConflictError(InputError):
     """Preserve existing data for human review."""
+
+
+class BudgetExceeded(InputError):
+    def __init__(self, kind: str):
+        self.kind = kind
+        super().__init__(kind)
+
+
+def check_source_budget(directory: Path | None, *, media_limit: int | None = None,
+                        deadline: float | None = None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise BudgetExceeded('source-time-limit')
+    if directory is None or not directory.exists():
+        return
+    total = media = json_bytes = 0
+    for path in directory.rglob('*'):
+        if path.is_file():
+            size = path.stat().st_size
+            total += size
+            if path.name.startswith('media.'):
+                media += size
+            if '.json' in path.name:
+                json_bytes += size
+    # Counting retained merge intermediates as media is intentionally conservative.
+    if media_limit is not None and media > media_limit:
+        raise BudgetExceeded('media-byte-limit')
+    if total > 250 * 1024**2:
+        raise BudgetExceeded('source-disk-limit')
+    if json_bytes > 10 * 1024**2:
+        raise BudgetExceeded('derived-json-limit')
+
+
+def bounded_run(cmd: list[str], *, timeout: float, deadline: float | None = None,
+                directory: Path | None = None, media_limit: int | None = None,
+                output_limit: int = 5 * 1024**2, capture_output: bool = True,
+                text: bool = True, check: bool = False, env: dict | None = None) -> subprocess.CompletedProcess:
+    """Monitor every 50ms; limits can overshoot by writes made between checks.
+
+    No shell, output logs or cleanup. Partial files
+    remain in the source directory when the process group is stopped.
+    """
+    check_source_budget(directory, media_limit=media_limit, deadline=deadline)
+    started = time.monotonic()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
+    buffers = [bytearray(), bytearray()]
+    overflow = threading.Event()
+    media_highwater = {}
+    lock = threading.Lock()
+    def drain(stream, index):
+        try:
+            while chunk := stream.read(16384):
+                with lock:
+                    if sum(map(len, buffers)) + len(chunk) > output_limit:
+                        overflow.set()
+                        return
+                    buffers[index].extend(chunk)
+        finally:
+            stream.close()
+    readers = [threading.Thread(target=drain, args=(stream, index), daemon=True)
+               for index, stream in enumerate((proc.stdout, proc.stderr))]
+    for reader in readers:
+        reader.start()
+    try:
+        while True:
+            if overflow.is_set():
+                raise BudgetExceeded('metadata-output-limit')
+            check_source_budget(directory, media_limit=media_limit, deadline=deadline)
+            if media_limit is not None and directory is not None:
+                for path in directory.rglob('media.*'):
+                    if path.is_file():
+                        # Inode identity avoids double-counting a .part rename;
+                        # deleted/completed fragments retain their high-water bytes.
+                        stat = path.stat()
+                        key = (stat.st_dev, stat.st_ino)
+                        media_highwater[key] = max(media_highwater.get(key, 0), stat.st_size)
+                if sum(media_highwater.values()) > media_limit:
+                    raise BudgetExceeded('media-byte-limit')
+            if time.monotonic() - started >= timeout:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if proc.poll() is not None and not any(reader.is_alive() for reader in readers):
+                break
+            time.sleep(0.05)
+        stdout, stderr = (bytes(b).decode('utf-8', errors='replace') if text else bytes(b) for b in buffers)
+        result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+        if check:
+            result.check_returncode()
+        return result
+    finally:
+        if proc.poll() is None or any(reader.is_alive() for reader in readers):
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            # A child may outlive a terminated leader or ignore SIGTERM.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        for reader in readers:
+            reader.join(timeout=1)
 
 
 def timestamp(value: str) -> datetime:
@@ -56,13 +170,115 @@ def clean_url(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
-def source_id(url: str) -> str:
-    parts = urlsplit(url)
-    if parts.scheme in {'http', 'https'} and parts.hostname in {'instagram.com', 'www.instagram.com', 'm.instagram.com'}:
+TIKTOK_HOSTS = {'tiktok.com', 'www.tiktok.com', 'm.tiktok.com', 'vm.tiktok.com', 'vt.tiktok.com'}
+INSTAGRAM_HOSTS = {'instagram.com', 'www.instagram.com', 'm.instagram.com'}
+
+
+def parse_source_url(url: str) -> dict:
+    result = {'platform': None, 'kind': 'unsupported', 'source_id': None, 'retrieval_url': None}
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        if (parts.scheme not in {'http', 'https'} or parts.username is not None or parts.password is not None
+                or parts.port not in {None, 443 if parts.scheme == 'https' else 80}
+                or any(ord(c) < 33 for c in url) or '\\' in url):
+            return result
+    except ValueError:
+        return result
+    if host in INSTAGRAM_HOSTS:
+        result['platform'] = 'instagram'
         match = re.fullmatch(r'/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)/?', parts.path)
         if match:
-            return 'instagram-' + match[1]
-    return 'url-' + url_hash(url)
+            result.update(kind='canonical', source_id='instagram-' + match[1], retrieval_url=clean_url(url))
+        elif re.fullmatch(r'/share/(?:reel/)?[A-Za-z0-9_-]+/?', parts.path):
+            result.update(kind='short', retrieval_url=clean_url(url))
+    elif host in TIKTOK_HOSTS:
+        result['platform'] = 'tiktok'
+        match = re.fullmatch(r'/(?:@[A-Za-z0-9_.-]+/video|share/video)/([0-9]+)/?', parts.path)
+        if match and host in {'tiktok.com', 'www.tiktok.com', 'm.tiktok.com'}:
+            result.update(kind='canonical', source_id='tiktok-' + match[1],
+                          retrieval_url='https://www.tiktok.com' + parts.path.rstrip('/'))
+        elif ((host in {'vm.tiktok.com', 'vt.tiktok.com'} and re.fullmatch(r'/[A-Za-z0-9_-]+/?', parts.path))
+              or (host == 'www.tiktok.com' and re.fullmatch(r'/t/[A-Za-z0-9_-]+/?', parts.path))):
+            result.update(kind='short', retrieval_url='https://' + host + parts.path)
+    return result
+
+
+def source_id(url: str) -> str:
+    return parse_source_url(url)['source_id'] or 'url-' + url_hash(url)
+
+
+def public_addresses(host: str) -> list[str]:
+    return list(dict.fromkeys(row[4][0] for row in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)))
+
+
+def https_head(url: str, address: str) -> dict:
+    """One no-cookie HEAD, pinned to the validated IP with hostname TLS verification."""
+    parts = urlsplit(url)
+    connection = http.client.HTTPSConnection(parts.hostname, timeout=20, context=ssl.create_default_context())
+    try:
+        raw = socket.create_connection((address, 443), timeout=20)
+        try:
+            connection.sock = connection._context.wrap_socket(raw, server_hostname=parts.hostname)
+        except Exception:
+            raw.close()
+            raise
+        connection.request('HEAD', urlunsplit(('', '', parts.path or '/', parts.query, '')),
+                           headers={'User-Agent': 'Mozilla/5.0', 'Connection': 'close'})
+        response = connection.getresponse()
+        return {'status': response.status, 'location': response.getheader('Location'),
+                'retry_after': response.getheader('Retry-After')}
+    finally:
+        connection.close()
+
+
+def resolve_tiktok_short(url: str, request: Callable, *, resolver: Callable = public_addresses,
+                         now: datetime | None = None) -> dict:
+    """Validate every redirect before connecting; injectable transport takes (URL, IP)."""
+    parsed = parse_source_url(url)
+    if parsed['platform'] != 'tiktok' or parsed['kind'] != 'short':
+        return {'kind': 'unsupported-url'}
+    current = parsed['retrieval_url']
+    try:
+        for hop in range(6):
+            parts = urlsplit(current)
+            parsed = parse_source_url(current)
+            if (parts.scheme != 'https' or parts.hostname not in TIKTOK_HOSTS
+                    or parsed['kind'] == 'unsupported'):
+                return {'kind': 'unsafe-redirect'}
+            addresses = resolver(parts.hostname)
+            if not addresses or any(not ipaddress.ip_address(ip).is_global for ip in addresses):
+                return {'kind': 'unsafe-redirect'}
+            if parsed['kind'] == 'canonical':
+                return {'source_id': parsed['source_id'], 'retrieval_url': parsed['retrieval_url']}
+            response = request(current, addresses[0])
+            status = response['status']
+            if status == 429:
+                result = {'kind': 'rate-limit'}
+                retry = response.get('retry_after')
+                if isinstance(retry, str):
+                    try:
+                        base = now or datetime.now(timezone.utc)
+                        until = base + timedelta(seconds=int(retry)) if re.fullmatch(r'[0-9]+', retry) else parsedate_to_datetime(retry)
+                        if until.tzinfo is not None and until > base:
+                            result['retry_after'] = until.astimezone(timezone.utc).isoformat()
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+                return result
+            if status in {401, 403}:
+                return {'kind': 'login'}
+            if status not in {301, 302, 303, 307, 308}:
+                return {'kind': 'ambiguous'}
+            if hop == 5 or not isinstance(response.get('location'), str):
+                return {'kind': 'unsafe-redirect'}
+            current = urljoin(current, response['location'])
+    except (TimeoutError, socket.timeout):
+        return {'kind': 'timeout'}
+    except (OSError, http.client.HTTPException):
+        return {'kind': 'network'}
+    except (ValueError, KeyError, TypeError):
+        return {'kind': 'unsafe-redirect'}
+    return {'kind': 'unsafe-redirect'}
 
 
 def read_snapshot(path: Path) -> list[dict]:
@@ -148,8 +364,71 @@ def save_entry(cache: dict, entry: dict) -> None:
         cache['urls'][url_hash(url)] = copy.deepcopy(entry)
 
 
+def validate_media_metadata(data: dict) -> None:
+    if 'platform' in data:
+        if data['platform'] not in {'instagram', 'tiktok'}:
+            raise InputError('Invalid media platform.')
+        sid = data.get('source_id', '')
+        if sid.startswith(('instagram-', 'tiktok-')) and not sid.startswith(data['platform'] + '-'):
+            raise InputError('Media platform conflicts with source identity.')
+    if 'media_kind' in data:
+        if data['media_kind'] not in MEDIA_KINDS:
+            raise InputError('Invalid media kind.')
+        if data['media_kind'] != 'unknown' and not data.get('media_kind_evidence'):
+            raise InputError('Known media kind requires evidence provenance.')
+    records = []
+    for field in ('media_kind_history', 'media_kind_conflicts'):
+        if field in data:
+            if not isinstance(data[field], list):
+                raise InputError('Invalid media history.')
+            records += data[field]
+    if 'media_kind_evidence' in data:
+        records.append({'kind': data.get('media_kind'), **data['media_kind_evidence']} if isinstance(data['media_kind_evidence'], dict) else None)
+    for record in records:
+        if (not isinstance(record, dict) or record.get('kind') not in MEDIA_KINDS
+                or record.get('origin') not in {'metadata', 'user-confirmed'}):
+            raise InputError('Invalid media evidence provenance.')
+        timestamp(record.get('observed_at'))
+
+
+def merge_media_metadata(target: dict, incoming: dict, *, preserve_current: bool = False) -> None:
+    """Append evidence history; a derived observation cannot erase human confirmation."""
+    validate_media_metadata(incoming)
+    if incoming.get('platform'):
+        if target.get('platform') and target['platform'] != incoming['platform']:
+            raise ConflictError('Media platform conflict.')
+        target['platform'] = incoming['platform']
+    history = copy.deepcopy(target.get('media_kind_history', []))
+    for data in (target, incoming):
+        records = list(data.get('media_kind_history', []))
+        if data.get('media_kind_evidence'):
+            records.append({'kind': data['media_kind'], **data['media_kind_evidence']})
+        for record in records:
+            if record not in history:
+                history.append(copy.deepcopy(record))
+    if not history:
+        validate_media_metadata(target)
+        return
+    confirmations = [r for r in history if r['origin'] == 'user-confirmed']
+    if confirmations:
+        chosen = confirmations[0]
+    elif preserve_current and target.get('media_kind_evidence'):
+        chosen = {'kind': target['media_kind'], **target['media_kind_evidence']}
+    elif incoming.get('media_kind_evidence'):
+        chosen = {'kind': incoming['media_kind'], **incoming['media_kind_evidence']}
+    else:
+        chosen = history[-1]
+    target.update(media_kind=chosen['kind'], media_kind_evidence={k: chosen[k] for k in ('origin', 'observed_at')},
+                  media_kind_history=history)
+    conflicts = [r for r in history if r['kind'] != chosen['kind'] and r['kind'] != 'unknown']
+    if conflicts:
+        target['media_kind_conflicts'] = conflicts
+    validate_media_metadata(target)
+
+
 def apply_result(entry: dict, result: dict, run_id: str) -> dict:
     entry = copy.deepcopy(entry)
+    merge_media_metadata(entry, result)
     kind = result['kind']
     entry.update(attempted=True, processed=False, retry_after=result.get('retry_after'))
     if entry['retry_after']:
@@ -229,7 +508,7 @@ def run_batch(selected: list[dict], fetch: Callable, cache: dict, run_id: str,
             if entry.get('retry_after') and timestamp(entry['retry_after']) > (now or datetime.now(timezone.utc)):
                 continue  # This alias consumed its selected slot; never fill it again.
             sid = resolved
-            result = fetch({**capture, 'source_id': sid, 'retrieval_url': clean_url(capture['original_url']),
+            result = fetch({**capture, 'source_id': sid, 'retrieval_url': resolution.get('retrieval_url', clean_url(capture['original_url'])),
                             'refresh_requested': entry.get('refresh_requested', False)})
         else:
             result = resolution
@@ -287,8 +566,9 @@ def parse_note(text: str) -> dict:
         raise InputError('Invalid note status or review.')
     if type(metadata['reference_only']) is not bool:
         raise InputError('reference_only must be a boolean.')
-    if not isinstance(metadata['source_id'], str) or not re.fullmatch(r'(?:instagram-[A-Za-z0-9_-]+|url-[a-f0-9]{64})', metadata['source_id']):
+    if not isinstance(metadata['source_id'], str) or not re.fullmatch(r'(?:instagram-[A-Za-z0-9_-]+|tiktok-[0-9]+|url-[a-f0-9]{64})', metadata['source_id']):
         raise InputError('Invalid source identity.')
+    validate_media_metadata(metadata)
     timestamp(metadata['saved_at'])
     timestamp(metadata['processed_at'])
     if metadata['acted_on'] is not None:
@@ -358,6 +638,7 @@ def reconcile_notes(notes_dir: Path, cache: dict) -> dict:
             awaiting_updated_note = False
         if not entry.get('refresh_requested') and not awaiting_updated_note:
             entry.update(outcome=note['status'], blocked_reason=note['blocked_reason'], processed=True)
+        merge_media_metadata(entry, note, preserve_current=bool(entry.get('refresh_requested') or awaiting_updated_note))
         save_entry(result, entry)
     # A missing/offloaded known note must not be recreated under another name.
     for sid, entry in entries_by_source(result).items():
@@ -387,12 +668,17 @@ def safe_write_note(path: Path, text: str, expected_text: str | None) -> None:
     if expected_text is not None:
         previous = parse_note(expected_text)
         old, new = previous['metadata'], proposed['metadata']
-        agent_fields = {'processed_at', 'status', 'blocked_reason', 'digest_weeks', 'source_urls', 'preparation_run_id'}
+        agent_fields = {'processed_at', 'status', 'blocked_reason', 'digest_weeks', 'source_urls', 'preparation_run_id'} | MEDIA_FIELDS
         for field, value in old.items():
             if field not in agent_fields and new.get(field) != value:
                 raise ConflictError(f'Would alter preserved note field: {field}.')
         if not set(old['digest_weeks']).issubset(new['digest_weeks']):
             raise ConflictError('Would erase digest history.')
+        if any(record not in new.get('media_kind_history', []) for record in old.get('media_kind_history', [])):
+            raise ConflictError('Would erase media evidence history.')
+        if old.get('media_kind_evidence', {}).get('origin') == 'user-confirmed':
+            if any(old.get(k) != new.get(k) for k in ('media_kind', 'media_kind_evidence')):
+                raise ConflictError('Would alter confirmed media kind.')
         if not set(old.get('source_urls', [old['source_url']])).issubset(new.get('source_urls', [new['source_url']])):
             raise ConflictError('Would erase original URL aliases.')
         if human_sections(previous['body']) != human_sections(proposed['body']):
@@ -460,9 +746,11 @@ def pending_notes(cache: dict) -> list[dict]:
 
 def summarize(captures: list[dict], cache: dict) -> dict:
     sources = entries_by_source(cache)
+    source_ids = set(sources)
     waiting = {}
     for c in captures:
         sid = cache['urls'].get(url_hash(c['original_url']), {}).get('source_id', source_id(c['original_url']))
+        source_ids.add(sid)
         e = sources.get(sid, {})
         if e.get('outcome') not in TERMINAL:
             waiting[sid] = e.get('temporary_reason') or 'never-attempted'
@@ -470,10 +758,17 @@ def summarize(captures: list[dict], cache: dict) -> dict:
     classified = [e for e in sources.values() if e.get('outcome') in TERMINAL]
     blocked = [e for e in classified if e['outcome'] == 'blocked']
     carousel = sum(e.get('blocked_reason') == 'not-video' for e in blocked)
+    known_media = [e for e in sources.values() if e.get('media_kind') in MEDIA_KINDS - {'unknown'} and e.get('media_kind_evidence')]
+    known_carousels = sum(e['media_kind'] in {'carousel', 'mixed'} for e in known_media)
     return {'waiting': len(waiting), 'waiting_reasons': reasons, 'blocked': len(blocked),
             'not_video': carousel, 'classified': len(classified),
             'carousel_share': carousel / len(classified) if classified else None,
-            'pending_notes': len(pending_notes(cache))}
+            'pending_notes': len(pending_notes(cache)),
+            'completed_notes': sum(bool(e.get('processed') and e.get('note_path')) for e in sources.values()),
+            'known_media_sources': len(known_media), 'carousel_sources': known_carousels,
+            'unknown_media_sources': len(source_ids) - len(known_media),
+            'carousel_share_known_media': known_carousels / len(known_media) if known_media else None,
+            'media_kind_conflicts': sum(bool(e.get('media_kind_conflicts')) for e in sources.values())}
 
 
 def atomic_write(path: Path, text: str) -> None:
@@ -555,6 +850,8 @@ class PublicInstagramAdapter:
         self.work, self.model, self.run_id = work.resolve(), model.resolve(), run_id
         self.metadata = {}
         self.last_request = 0.0
+        self.platform = 'instagram'
+        self.deadline = None
 
     def command(self) -> list[str]:
         return [sys.executable, '-m', 'yt_dlp', '--ignore-config', '--no-cache-dir',
@@ -566,11 +863,15 @@ class PublicInstagramAdapter:
                                  '--load-info-json', str(metadata), '-o', str(directory / 'media.%(ext)s')]
 
     def _metadata(self, url: str) -> dict:
+        if self.deadline is None:
+            self.deadline = time.monotonic() + 900
         time.sleep(max(0, 3 - (time.monotonic() - self.last_request)))
         self.last_request = time.monotonic()
         try:
-            result = subprocess.run(self.command() + ['--skip-download', '--dump-single-json', url],
-                                    capture_output=True, text=True, timeout=90)
+            result = bounded_run(self.command() + ['--skip-download', '--dump-single-json', url],
+                                 capture_output=True, text=True, timeout=90, deadline=self.deadline)
+        except BudgetExceeded as exc:
+            return {'failure': {'kind': exc.kind}}
         except subprocess.TimeoutExpired:
             return {'failure': {'kind': 'timeout'}}
         if result.returncode:
@@ -622,7 +923,11 @@ class PublicInstagramAdapter:
             return {'kind': 'local-assets-unavailable'}
 
     def prepare(self, capture: dict) -> dict:
+        if self.deadline is None:
+            self.deadline = time.monotonic() + 900
         sid = capture['source_id']
+        if not re.fullmatch(r'instagram-[A-Za-z0-9_-]+|tiktok-[0-9]+', sid) or not sid.startswith(self.platform + '-'):
+            return {'kind': 'identity-conflict'}
         receipt = self.work / 'assets' / sid / 'prepared.json'
         if receipt.exists() and not capture.get('refresh_requested'):
             return self._receipt(receipt, sid)
@@ -648,9 +953,12 @@ class PublicInstagramAdapter:
             info = self._metadata(capture['retrieval_url'])
         if 'failure' in info:
             return info['failure']
+        if self.platform == 'tiktok' and (info.get('extractor_key') != 'TikTok'
+                or info.get('_type', 'video') != 'video' or info.get('entries') is not None):
+            return {'kind': 'identity-conflict'}
         if result := classify_metadata(info):
             return result
-        if str(info.get('id')) != sid.removeprefix('instagram-'):
+        if str(info.get('id')) != sid.removeprefix(self.platform + '-'):
             return {'kind': 'identity-conflict'}
         if info.get('duration') and info['duration'] > 600:
             return {'kind': 'duration-limit'}
@@ -661,22 +969,38 @@ class PublicInstagramAdapter:
             atomic_write(resume, json.dumps({'directory': str(directory), 'refresh': capture.get('refresh_requested', False)}))
         metadata = directory / 'metadata.json'
         try:
+            check_source_budget(directory, media_limit=100 * 1024**2, deadline=self.deadline)
             # Receipt is written only after the downloader has returned success;
             # merely finding a partial media file is not proof of completion.
             downloaded = directory / 'download-complete.json'
             if not downloaded.exists():
-                download = subprocess.run(self.download_command(metadata, directory),
-                                          capture_output=True, text=True, timeout=180)
+                download = bounded_run(self.download_command(metadata, directory),
+                                       capture_output=True, text=True, timeout=180, deadline=self.deadline,
+                                       directory=directory, media_limit=100 * 1024**2)
                 if download.returncode:
                     return classify_retrieval_error(download.stderr)
+                check_source_budget(directory, media_limit=100 * 1024**2, deadline=self.deadline)
                 atomic_write(downloaded, json.dumps({'source_id': sid}))
             media = next((directory / f'media.{ext}' for ext in ('mp4', 'webm', 'mkv')
                           if (directory / f'media.{ext}').is_file()), None)
+            if self.platform == 'tiktok':
+                candidates = list(directory.glob('media.*'))
+                expected = {media.name} if media else set()
+                for fmt in info.get('requested_formats', []):
+                    format_id, extension = fmt.get('format_id'), fmt.get('ext')
+                    if (not isinstance(format_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', format_id)
+                            or extension not in {'mp4', 'webm', 'mkv', 'mp3', 'm4a', 'aac', 'opus', 'ogg'}):
+                        return {'kind': 'unexpected-media-output'}
+                    expected.add(f'media.f{format_id}.{extension}')
+                if (media is None or any(p.name not in expected or p.is_symlink() or not p.is_file()
+                        or p.resolve().parent != directory.resolve() or not p.stat().st_size for p in candidates)):
+                    return {'kind': 'unexpected-media-output'}
             if media is None:
                 return {'kind': 'media-unavailable-or-size-limit'}
-            probe = subprocess.run(['ffprobe', '-v', 'error', '-show_entries',
+            probe = bounded_run(['ffprobe', '-v', 'error', '-show_entries',
                                     'format=duration:stream=codec_type', '-of', 'json', str(media)],
-                                   check=True, capture_output=True, text=True, timeout=30)
+                                   check=True, capture_output=True, text=True, timeout=30,
+                                   directory=directory, deadline=self.deadline)
             details = json.loads(probe.stdout)
             duration = float(details['format']['duration'])
             if duration <= 0 or duration > 600:
@@ -694,38 +1018,116 @@ class PublicInstagramAdapter:
                     from uuid import uuid4
                     transcript.rename(transcript.with_name('transcript-incomplete-' + uuid4().hex + '.json'))
             if audio and not transcript_complete:
-                worker = subprocess.run([sys.executable, str(Path(__file__).resolve()),
+                worker = bounded_run([sys.executable, str(Path(__file__).resolve()),
                                          '--transcribe', str(media), '--model', str(self.model),
                                          '--output', str(transcript)], capture_output=True, text=True,
-                                        env={**os.environ, 'HF_HUB_OFFLINE': '1'}, timeout=300)
+                                        env={**os.environ, 'HF_HUB_OFFLINE': '1'}, timeout=300,
+                                        directory=directory, deadline=self.deadline)
                 if worker.returncode:
                     return {'kind': 'local-transcription-error'}
             elif not audio and not transcript_complete:
                 atomic_write(transcript, json.dumps({'text': '', 'segments': [], 'gap': 'No audio track.'}))
+            check_source_budget(directory, deadline=self.deadline)
             frames = []
             import math
             for second in range(0, math.ceil(duration), max(10, math.ceil(duration / 24))):
                 frame = directory / f'frame-{second:04}s.jpg'
                 if not frame.exists():
-                    subprocess.run(['ffmpeg', '-v', 'error', '-n', '-ss', str(second), '-i', str(media),
+                    bounded_run(['ffmpeg', '-v', 'error', '-n', '-ss', str(second), '-i', str(media),
                                     '-frames:v', '1', '-vf', 'scale=720:-2', str(frame)],
-                                   check=True, capture_output=True, text=True, timeout=30)
+                                   check=True, capture_output=True, text=True, timeout=30,
+                                   directory=directory, deadline=self.deadline)
                 if frame.is_file():
                     frames.append({'seconds': second, 'path': str(frame)})
             raw = json.loads(transcript.read_text())
             result = {'source_id': sid, 'kind': 'ready' if raw.get('text', '').strip() else 'partial',
+                      'platform': self.platform, 'media_kind': 'video',
+                      'media_kind_evidence': {'origin': 'metadata', 'observed_at': datetime.now(timezone.utc).isoformat()},
                       'assets': {'media': str(media), 'metadata': str(metadata),
                                  'transcript': str(transcript), 'frames': frames,
                                  'title': info.get('title'), 'caption': info.get('description'),
                                  'duration': duration, 'model': str(self.model),
                                  'gaps': ['Sampled frames can miss brief text; transcript is not verbatim ground truth.']}}
+            check_source_budget(directory, deadline=self.deadline)
             atomic_write(receipt, json.dumps(result, indent=2))
             atomic_write(resume, json.dumps({'directory': str(directory), 'completed': True}))
             return result
+        except BudgetExceeded as exc:
+            return {'kind': exc.kind}
         except subprocess.TimeoutExpired:
             return {'kind': 'timeout'}
         except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
             return {'kind': 'local-preparation-error'}
+
+
+class PublicTikTokAdapter(PublicInstagramAdapter):
+    """Reuse local video preparation, with strict TikTok metadata dispatch."""
+    def __init__(self, work: Path, model: Path, run_id: str):
+        super().__init__(work, model, run_id)
+        self.platform = 'tiktok'
+
+    def command(self) -> list[str]:
+        return super().command() + ['--use-extractors', 'TikTok']
+
+
+class MediaAdapter:
+    """Platform routing only; cache, selection and retry ownership remain in run_batch."""
+    def __init__(self, work: Path, model: Path, run_id: str, *, tiktok_enabled: bool = False,
+                 request: Callable = https_head, resolver: Callable = public_addresses):
+        self.instagram = PublicInstagramAdapter(work, model, run_id)
+        self.tiktok = PublicTikTokAdapter(work, model, run_id)
+        self.tiktok_enabled = tiktok_enabled
+        self.request, self.resolver = request, resolver
+        self.last_request = 0.0
+
+    def resolve(self, capture: dict) -> dict:
+        self.instagram.deadline = self.tiktok.deadline = time.monotonic() + 900
+        self._sync_request_clocks()
+        try:
+            return self._resolve(capture)
+        finally:
+            self._sync_request_clocks()
+
+    def _sync_request_clocks(self) -> None:
+        latest = max(self.last_request, self.instagram.last_request, self.tiktok.last_request)
+        self.last_request = self.instagram.last_request = self.tiktok.last_request = latest
+
+    def _resolve(self, capture: dict) -> dict:
+        parsed = parse_source_url(capture['original_url'])
+        if parsed['kind'] == 'unsupported':
+            return {'kind': 'unsupported-url' if parsed['platform'] else 'unsupported-platform'}
+        if parsed['platform'] == 'instagram':
+            return self.instagram.resolve(capture)
+        if not self.tiktok_enabled:
+            return {'kind': 'unsupported-platform'}
+        cached = capture.get('source_id', '')
+        if parsed['kind'] == 'canonical':
+            if cached.startswith('tiktok-') and cached != parsed['source_id']:
+                return {'kind': 'identity-conflict'}
+            return {'source_id': parsed['source_id'], 'retrieval_url': parsed['retrieval_url']}
+        if re.fullmatch(r'tiktok-[0-9]+', cached):
+            return {'source_id': cached, 'retrieval_url': 'https://www.tiktok.com/@_/video/' + cached[7:]}
+        time.sleep(max(0, 3 - (time.monotonic() - self.last_request)))
+        self.last_request = time.monotonic()
+        return resolve_tiktok_short(capture['original_url'], self.request, resolver=self.resolver)
+
+    def prepare(self, capture: dict) -> dict:
+        sid = capture['source_id']
+        if sid.startswith('instagram-'):
+            adapter = self.instagram
+        elif sid.startswith('tiktok-') and self.tiktok_enabled:
+            adapter = self.tiktok
+            parsed = parse_source_url(capture.get('retrieval_url', ''))
+            if parsed['kind'] != 'canonical' or parsed['source_id'] != sid:
+                return {'kind': 'identity-conflict'}
+        else:
+            return {'kind': 'unsupported-platform'}
+        # The source spacing is global across platforms, not per adapter.
+        self._sync_request_clocks()
+        try:
+            return adapter.prepare(capture)
+        finally:
+            self._sync_request_clocks()
 
 
 def checked_existing(path: Path, expected: str | None) -> str | None:
@@ -792,6 +1194,7 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime) -> dic
                         'review': 'new', 'acted_on': None, 'reference_only': False, 'digest_weeks': []}
         metadata.update(processed_at=now.isoformat(), status=entry['outcome'],
                         blocked_reason=entry.get('blocked_reason'), preparation_run_id=entry['preparation_run_id'])
+        merge_media_metadata(metadata, entry)
         metadata['source_urls'] = list(dict.fromkeys(metadata.get('source_urls', [metadata['source_url']]) + entry['source_urls']))
         text = render_note(metadata, item['title'], item, before)
         parse_note(text)
@@ -897,7 +1300,7 @@ def main(argv: list[str] | None = None) -> int:
             selected = select_batch(captures, state, now)
             batch = {}
             if not args.preview:
-                adapter = PublicInstagramAdapter(args.work_dir, model, run_id)
+                adapter = MediaAdapter(args.work_dir, model, run_id, tiktok_enabled=config.get('tiktok_enabled') is True)
                 batch = run_batch(selected, adapter.prepare, state, run_id, resolve=adapter.resolve,
                                   persist=lambda s: write_cache(args.work_dir / 'url-cache.json', s), now=now)
             manifest = {**batch, 'mode': 'preview-no-retrieval' if args.preview else 'prepared-evidence', 'run_id': run_id,
