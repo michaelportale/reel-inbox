@@ -76,7 +76,7 @@ def check_source_budget(directory: Path | None, *, media_limit: int | None = Non
 
 def bounded_run(cmd: list[str], *, timeout: float, deadline: float | None = None,
                 directory: Path | None = None, media_limit: int | None = None,
-                output_limit: int = 5 * 1024**2, capture_output: bool = True,
+                output_limit: int = 5 * 1024**2,
                 text: bool = True, check: bool = False, env: dict | None = None) -> subprocess.CompletedProcess:
     """Monitor every 50ms; limits can overshoot by writes made between checks.
 
@@ -869,7 +869,7 @@ class PublicInstagramAdapter:
         self.last_request = time.monotonic()
         try:
             result = bounded_run(self.command() + ['--skip-download', '--dump-single-json', url],
-                                 capture_output=True, text=True, timeout=90, deadline=self.deadline)
+                                 text=True, timeout=90, deadline=self.deadline)
         except BudgetExceeded as exc:
             return {'failure': {'kind': exc.kind}}
         except subprocess.TimeoutExpired:
@@ -975,7 +975,7 @@ class PublicInstagramAdapter:
             downloaded = directory / 'download-complete.json'
             if not downloaded.exists():
                 download = bounded_run(self.download_command(metadata, directory),
-                                       capture_output=True, text=True, timeout=180, deadline=self.deadline,
+                                       text=True, timeout=180, deadline=self.deadline,
                                        directory=directory, media_limit=100 * 1024**2)
                 if download.returncode:
                     return classify_retrieval_error(download.stderr)
@@ -999,7 +999,7 @@ class PublicInstagramAdapter:
                 return {'kind': 'media-unavailable-or-size-limit'}
             probe = bounded_run(['ffprobe', '-v', 'error', '-show_entries',
                                     'format=duration:stream=codec_type', '-of', 'json', str(media)],
-                                   check=True, capture_output=True, text=True, timeout=30,
+                                   check=True, text=True, timeout=30,
                                    directory=directory, deadline=self.deadline)
             details = json.loads(probe.stdout)
             duration = float(details['format']['duration'])
@@ -1020,7 +1020,7 @@ class PublicInstagramAdapter:
             if audio and not transcript_complete:
                 worker = bounded_run([sys.executable, str(Path(__file__).resolve()),
                                          '--transcribe', str(media), '--model', str(self.model),
-                                         '--output', str(transcript)], capture_output=True, text=True,
+                                         '--output', str(transcript)], text=True,
                                         env={**os.environ, 'HF_HUB_OFFLINE': '1'}, timeout=300,
                                         directory=directory, deadline=self.deadline)
                 if worker.returncode:
@@ -1035,7 +1035,7 @@ class PublicInstagramAdapter:
                 if not frame.exists():
                     bounded_run(['ffmpeg', '-v', 'error', '-n', '-ss', str(second), '-i', str(media),
                                     '-frames:v', '1', '-vf', 'scale=720:-2', str(frame)],
-                                   check=True, capture_output=True, text=True, timeout=30,
+                                   check=True, text=True, timeout=30,
                                    directory=directory, deadline=self.deadline)
                 if frame.is_file():
                     frames.append({'seconds': second, 'path': str(frame)})
