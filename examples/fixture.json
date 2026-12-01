@@ -1,0 +1,47 @@
+{
+  "_comment": "SYNTHETIC. No real video, account, or URL. The entry is what preparation would cache for one source; the bundle is what the reviewing agent would hand to the publisher. tests/test_example.py runs both through the real publisher and checks the two Markdown files in this directory against its output.",
+  "now": "2026-01-05T15:00:00+00:00",
+  "entry": {
+    "source_id": "instagram-EXAMPLE",
+    "source_urls": ["https://www.instagram.com/reel/EXAMPLE/"],
+    "saved_at": "2026-01-01T12:00:00+00:00",
+    "context": "",
+    "attempted": true,
+    "ambiguous_failures": 0,
+    "last_counted_run_id": null,
+    "outcome": "ready",
+    "blocked_reason": null,
+    "note_path": null,
+    "processed": false,
+    "assets": {},
+    "retry_after": null,
+    "preparation_run_id": "example-run",
+    "platform": "instagram",
+    "media_kind": "video",
+    "media_kind_evidence": {"origin": "metadata", "observed_at": "2026-01-05T14:58:00+00:00"}
+  },
+  "bundle": {
+    "digest_expected_sha256": null,
+    "notes": [
+      {
+        "source_id": "instagram-EXAMPLE",
+        "preparation_run_id": "example-run",
+        "expected_sha256": null,
+        "title": "Synthetic example: a shell alias for a daily command",
+        "claim": "The creator says one shell alias replaces a five-step daily command (transcript 0:04 to 0:19). The alias text is shown on screen at 0:12; the audio never reads it out.",
+        "verdict": "Small but real. The alias matches the documented flags of the tool it wraps (checked against the tool's manual on 2026-01-05), and it does nothing the tool cannot already do. Worth two minutes, not a workflow change.",
+        "artifacts": "- Frame at 0:12: the alias as shown on screen (copied from the frame, not reconstructed).\n- Caption: no additional commands.\n- Not verified: the creator's claim that it \"saves ten minutes a day\".",
+        "next_action": "Try the alias in a scratch shell before adding it to a profile."
+      }
+    ],
+    "digest": [
+      {
+        "source_id": "instagram-EXAMPLE",
+        "benefit": "One alias for a command you run every day.",
+        "effort": "Two minutes; no install.",
+        "uncertainty": "The time-saved claim is the creator's and is unverified.",
+        "next_action": "Try it in a scratch shell."
+      }
+    ]
+  }
+}
