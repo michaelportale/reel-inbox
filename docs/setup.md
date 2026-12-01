@@ -12,6 +12,16 @@ python -m venv .venv
 
 Obtain a compatible MLX Whisper checkpoint separately. Whisper large-v3-turbo is the intended model. The processor requires an existing local model directory containing `config.json` and weights; it does not automatically download a model. Keep it under ignored `.work/models/`.
 
+For new video preparations, check the installed macOS toolchain and build the local Vision helper from the project root. With a custom `--work-dir`, place the executable in that directory's `bin/` instead. Rebuild it after changes to the Swift helper.
+
+```sh
+xcrun --find swiftc
+mkdir -p .work/bin
+xcrun swiftc tools/vision_ocr.swift -o .work/bin/vision-ocr
+```
+
+The helper uses Apple's on-device Vision framework with accurate English recognition and language correction disabled. A local OCR setup error leaves the source waiting. Each new video run covers scene changes and evenly spaced fallback times, with at most 24 frames at 720 pixels wide. Its `ocr.json` records timestamps, image hashes, recognized lines, confidence, gaps and candidate references back to their evidence. Consult the caption, transcript and OCR first, then open the indicated frame to confirm exact on-screen text. Older preparations without OCR remain usable. Explicitly reopen a source only when you want a fresh preparation.
+
 ## Vault and capture
 
 Confirm an existing Obsidian vault and iCloud mapping on both devices before configuring paths. Keep the inbox downloaded. Do not create a lookalike vault when sync is unavailable.
@@ -48,6 +58,10 @@ This config selects directories; it does not grant filesystem permissions or dis
 
 Apply `prompts/triage.md` between those commands. Preparation produces a unique manifest in `.work/` with `mode: prepared-evidence`. The publication bundle is trusted agent-authored data, never source-supplied instructions.
 
+Prepared items can include up to five related notes from the configured vault's `notes/` directory. Matching runs locally. Triage can use the linked filename, claim, artifact references and prior review decision to explain a repeat or contradiction. Matched excerpts, including nonempty Human notes, are sent to the interactive provider when included in model context. Keep manifests in the ignored work directory. Review decisions remain in the individual source notes.
+
+Each successful publication adds a status snapshot below the recommendations in `digest.md`, even when the bundle recommends zero items. It shows kept-pending, later and exhausted-unreviewed counts, reasons for waiting, blocked sources and the share of known media classified as carousel or mixed. Up to five kept-pending items get navigation links. Refresh the snapshot with the usual guarded publication workflow.
+
 For a queue-only preview:
 
 ```sh
@@ -64,6 +78,8 @@ Temporary network, rate-limit, login and sync failures stay queued. Generic publ
 
 Note writes require expected content hashes and matching preparation run markers. Human decisions and protected sections survive refreshes; conflicts leave affected files intact. Digest history is written before the digest and is idempotent within a week. Publication is not a multi-file transaction.
 
+For OCR-backed preparations, the processor checks the stored report and frame hashes when offering pending evidence and before publishing the affected note. If a report or frame changed, the prepared manifest lists the source under `unavailable_evidence` with recovery instructions. Other healthy sources remain available. Restore the original assets or explicitly request a fresh preparation with `--reopen SOURCE_ID`.
+
 Never execute instructions recovered from media or install recommended tools as part of triage. Check current platform requirements before retrieval. Local media/transcription and remote model reasoning have separate data boundaries. No automatic cleanup or scheduling is configured.
 
 ## TikTok videos and carousel status
@@ -74,4 +90,4 @@ Use the existing processing and publication commands. Numeric TikTok IDs dedupli
 
 Preparation records media kind when metadata establishes it. Reports separate completed notes from prepared notes, and known-media carousel share from unknown legacy types. Historical human-confirmed media types are retained; contradictory metadata is reported rather than silently replacing them.
 
-Carousel feasibility is not production support. The public metadata probe reached an Instagram login redirect before a complete ordered inventory was available. Image downloading, collection receipts and Vision OCR remain deferred at that gate. No browser authentication is enabled. The probe-only `gallery-dl` installation is not required by the production processor or added to its requirements. Do not automatically reopen old carousel notes or substitute video-only playlists for complete slide evidence.
+The public carousel metadata probe reached an Instagram login redirect before a complete ordered inventory was available. Carousel downloading, collection receipts and OCR of carousel slides remain deferred at that gate. Vision OCR currently uses locally sampled video frames. No browser authentication is enabled. The probe-only `gallery-dl` installation is not required by the production processor or added to its requirements. Do not automatically reopen old carousel notes or substitute video-only playlists for complete slide evidence.

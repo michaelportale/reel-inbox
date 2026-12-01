@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import process as p
+from test_visual_text import fixture_visual_command, install_stub_vision
 from test_process import NOW, capture, entry
 
 
@@ -16,6 +17,7 @@ class ResourceBudgetTests(unittest.TestCase):
     def test_pipeline_does_not_receipt_oversized_download(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            install_stub_vision(root)
             a = p.PublicTikTokAdapter(root, root, 'run')
             def command(cmd, **kwargs):
                 if '--load-info-json' in cmd:
@@ -196,6 +198,7 @@ class IdentityTests(unittest.TestCase):
         for unexpected in (False, True, 'kept-intermediates'):
             with self.subTest(unexpected=unexpected), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
+                install_stub_vision(root)
                 a = p.MediaAdapter(root, root, 'run', tiktok_enabled=True)
                 def command(cmd, **kwargs):
                     if '--load-info-json' in cmd:
@@ -208,8 +211,8 @@ class IdentityTests(unittest.TestCase):
                             (directory / 'media.faudio.mp3').write_bytes(b'audio')
                     if cmd[0] == 'ffprobe':
                         return subprocess.CompletedProcess(cmd, 0, '{"format":{"duration":"1"},"streams":[]}', '')
-                    if cmd[0] == 'ffmpeg':
-                        Path(cmd[-1]).write_bytes(b'synthetic frame')
+                    if result := fixture_visual_command(cmd):
+                        return result
                     return subprocess.CompletedProcess(cmd, 0, '', '')
                 c = {'source_id': 'tiktok-123', 'retrieval_url': 'https://www.tiktok.com/@one/video/123'}
                 info = {'id': '123', 'extractor_key': 'TikTok', 'ext': 'mp4',
@@ -220,7 +223,7 @@ class IdentityTests(unittest.TestCase):
                 if unexpected is not True:
                     self.assertEqual(result['platform'], 'tiktok')
                     self.assertEqual(result['media_kind'], 'video')
-                    self.assertEqual(len(result['assets']['frames']), 1)
+                    self.assertEqual(len(result['assets']['frames']), 2)
                     with patch('process.bounded_run', side_effect=AssertionError('reuse receipt')):
                         self.assertEqual(a.prepare(c), result)
 
