@@ -53,6 +53,7 @@ class GitIgnoreTests(unittest.TestCase):
             'breakdowns/source.md', 'captures/links.txt', 'exports/review.csv',
             'reels/source.json', 'frames/frame.jpg',
             'metadata.json', 'prepared.json', 'resume.json', 'download-complete.json',
+            'ocr.json', 'ocr.json.partial', 'nested/ocr.json',
             'url-cache.json.backup', 'manifest-run.json.before-change',
             'triage-run.json.backup', 'review-bundle.json', 'review-bundle-run.json',
             'bundle.json', 'BUNDLE.json', 'breakdown-source.md',
@@ -88,7 +89,7 @@ class GitIgnoreTests(unittest.TestCase):
             '.gitignore', '.python-version', 'README.md', 'docs/setup.md',
             'process.py', 'requirements.txt', 'prompts/triage.md',
             'tests/test_process.py', 'tests/test_live.py', 'tests/test_media.py',
-            'tests/test_gitignore.py', 'docs/architecture.md',
+            'tests/test_gitignore.py', 'docs/ARCHITECTURE.md',
             'tests/fixtures/synthetic-source.json',
         ]
         self.assertEqual(self.ignored(paths), set())
