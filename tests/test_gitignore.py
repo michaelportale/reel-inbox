@@ -53,6 +53,7 @@ class GitIgnoreTests(unittest.TestCase):
             'breakdowns/source.md', 'captures/links.txt', 'exports/review.csv',
             'reels/source.json', 'frames/frame.jpg',
             'metadata.json', 'prepared.json', 'resume.json', 'download-complete.json',
+            'ocr.json', 'ocr.json.partial', 'nested/ocr.json',
             'url-cache.json.backup', 'manifest-run.json.before-change',
             'triage-run.json.backup', 'review-bundle.json', 'review-bundle-run.json',
             'bundle.json', 'BUNDLE.json', 'breakdown-source.md',
