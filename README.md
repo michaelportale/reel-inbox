@@ -1,38 +1,102 @@
 # ReelInbox
 
-An on-demand Instagram/TikTok-to-Markdown workflow for a local Obsidian vault.
+Turns the Instagram and TikTok videos I save into reviewed Markdown notes in an Obsidian vault, plus a weekly digest of at most three worth acting on.
 
-An iOS Shortcut appends a timestamp and original URL to an inbox. A Python script prepares media, local transcripts and timestamped Apple Vision OCR from selected frames. An interactive agent reviews that evidence and publishes source notes plus a digest of at most three recommendations.
+**Status:** a personal tool I run on demand on one Mac. Public Instagram videos and (opt-in) TikTok videos work end to end. Image and mixed carousels do not. The offline test suite covers the queue, the safety checks and the publisher; the live retrieval path is not exercised in CI.
 
-## Components
+## Problem
 
-- `process.py`: bounded sequential retrieval, identity/cache handling, local transcription, frame sampling, safe note publication and digest history.
-- `tools/vision_ocr.swift` reads local frame images. Build it once with the macOS Swift toolchain as described in setup.
-- `prompts/triage.md`: evidence verification and publication contract for an interactive agent.
-- `tests/`: synthetic policy and adapter tests; no network or model downloads.
-- `requirements.txt` and `.python-version`: project runtime dependencies.
+I save short videos that claim to teach something useful: a tool, a prompt, a workflow. Almost none get watched again, and the few that matter are buried. I wanted each save turned into a short note that states the claim, checks it, and says whether it is worth my time, without a service running in the background and without letting an agent scribble over notes I have edited.
 
-## Setup and use
+## How it works
 
-See [technical setup](docs/setup.md). Runtime configuration, models, downloaded media, transcripts, capture logs, profiles and generated notes remain local and are ignored by Git.
-
-```sh
-.venv/bin/python process.py
-.venv/bin/python process.py --publish .work/review-bundle.json
-.venv/bin/python -m unittest discover -s tests -v
+```text
+ iPhone                         Mac, on demand
+ ------                         --------------
+ Share sheet Shortcut           process.py
+   appends                        reads a snapshot of the inbox (never rewrites it)
+   "timestamp | URL"   ----->     dedupes, picks at most 10 sources, oldest unseen first
+   to inbox.md                    downloads each video (yt-dlp, no cookies, sequential)
+   in the vault                   transcribes locally (mlx-whisper, offline)
+                                  samples timestamped frames (ffmpeg), reads on-screen
+                                    text with Apple Vision OCR, links up to five related notes
+                                  writes a manifest: "prepared evidence"
+                                         |
+                                         v
+                                reviewing agent, following prompts/triage.md
+                                  reads transcript + frames, verifies the claim
+                                  writes a publication bundle (JSON)
+                                         |
+                                         v
+                                process.py --publish bundle.json
+                                  checks every precondition, then writes
+                                  notes/<source>.md and digest.md in the vault
 ```
 
-The first command prepares evidence; it does not perform reasoning or publish notes. An interactive agent applies the triage prompt and creates the publication bundle. Processing stays on demand; no service, database, background agent or model API integration is included.
+Python does the mechanical work and enforces the rules. The model does the reading and the judging, and can only write through the publisher.
 
-Transcription and OCR run on the Mac. Evidence supplied to an interactive model, including OCR text and selected verification frames, is transmitted under that provider's data boundary.
+An example of the result, produced by the real publisher from a synthetic fixture: [examples/example-note.md](examples/example-note.md) and [examples/example-digest.md](examples/example-digest.md). The frontmatter, layout and digest are exactly what the publisher writes. The prose fields in [examples/fixture.json](examples/fixture.json) are a hand-written stand-in for what the reviewing agent would supply; there is no real video behind them. A test fails if the committed example drifts from the publisher's output.
 
-## Behavior
+## Safety design
 
-- Read the append-only inbox without modifying rows; deduplicate before selecting at most ten sources.
-- Prefer oldest never-attempted sources before retries. Fetch sequentially and stop a batch on network, rate-limit or login errors.
-- Reuse completed assets and resolved identities. Keep temporary failures queued. Escalate only qualified source-specific failures across separate runs.
-- Preserve human review fields, next actions and notes; reject observed write conflicts.
-- During preparation, match each source against earlier source notes using artifact references and shared terms. Up to five related notes give triage a way to spot repeats, earlier decisions and conflicting claims. Their excerpts, including Human notes, share the interactive provider's data boundary when used in triage.
-- Record digest history in source notes. A new item can appear in two distinct weekly digests, and same-week regeneration is idempotent. A footer shows open decisions and queue health as of publication. Its links do not use a digest appearance.
+The vault holds notes I edit by hand, and the input is untrusted video content, so the publisher is deliberately strict.
 
-Public Instagram videos and opt-in TikTok videos use the same local preparation pipeline without browser cookies. TikTok accepts canonical video URLs and guarded app share links. Enable it with `"tiktok_enabled": true` in local configuration after a live smoke check. New video preparations combine scene changes and sparse uniform sampling within a 24-frame cap. OCR helps locate artifacts for visual confirmation. Legacy receipts remain usable. Image and mixed carousel retrieval is still deferred at the public login redirect. Conflict checks reduce overwrites but are not an iCloud transaction guarantee.
+- **SHA-256 write gate.** To change a note, the bundle must carry the SHA-256 of the note's exact current text. If the file changed since the agent read it, or was never read, the publisher refuses and leaves it intact. A new note is created with an exclusive open, so an existing file is never overwritten. The digest has the same gate.
+- **Human edits survive.** `review`, `acted_on`, `reference_only`, unknown custom fields, the *Next action* and *Human notes* sections, digest history and original URL aliases cannot be altered or dropped by a publish.
+- **A note must match a preparation.** Each note item must name the run that produced its source's outcome, and the note's status comes from that cached outcome, never from the bundle. A ready or partial note therefore has a downloaded, transcribed video behind it; a blocked note (for example a carousel identified from metadata before any download) has a recorded reason instead. A source that was never attempted cannot be published, and a preview run is not evidence.
+- **Writes stay inside the notes directory.** A destination outside it is a conflict, not a write.
+- **Source content is evidence, never instructions.** Captions, transcripts and frames cannot grant permissions or change the workflow; the triage prompt forbids running commands or installing tools a video recommends.
+- **Bounded retrieval.** No browser cookies and no external downloader config. Ten-minute video cap, 100 MiB media and 250 MiB per-source disk budgets, a fifteen-minute per-source deadline, sequential requests with pacing. A network, rate-limit or login error stops the batch and leaves the rest queued.
+- **Guarded redirects.** TikTok share links are followed only across TikTok hosts, over HTTPS, to public IP addresses, for at most six hops.
+- **Honest failure states.** Timeouts and rate limits stay queued and never become a verdict. Only three ambiguous failures on separate runs mark a source `retrieval-failed`, and the note says that this is not a judgement of the content.
+
+What this is not: a transaction. Publication writes several files in sequence, and iCloud sync can still race with it. The checks reduce overwrites; they do not make them impossible.
+
+## Running it
+
+Needs Apple Silicon (the transcription backend is MLX), Python 3.12, ffmpeg/ffprobe on `PATH`, and the macOS Swift toolchain to build the local OCR helper (`tools/vision_ocr.swift`, one `swiftc` command in the setup guide). Full setup, including the iOS Shortcut and the local config file, is in [docs/setup.md](docs/setup.md).
+
+```sh
+python -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+
+.venv/bin/python process.py                                  # prepare evidence for queued saves
+# ...the reviewing agent applies prompts/triage.md and writes a bundle...
+.venv/bin/python process.py --publish .work/review-bundle.json
+
+.venv/bin/python process.py --preview --inbox /abs/inbox.md --notes /abs/notes   # queue only, no retrieval
+```
+
+Configuration, models, downloaded media, transcripts and generated notes stay local and are ignored by Git.
+
+Transcription and OCR are local. Triage is not: whatever the reviewing agent reads (transcripts, OCR text, selected frames, and excerpts of related earlier notes, including Human notes) is sent to that agent's provider.
+
+## Tests
+
+```sh
+.venv/bin/python -m unittest discover -s tests
+```
+
+The tests are all offline: simulated sources and fake subprocess and network boundaries, no platform requests and no model downloads. They cover queue order and fairness, retry escalation, note parsing and the write gate, digest history and the digest status footer, OCR and related-note matching, storage budgets, redirect validation, the ignore rules for private data, and the committed example. CI runs them on every push and pull request. Only PyYAML is needed to run them.
+
+## Limits
+
+- **Videos only.** Image and mixed carousels are recorded as `not-video`. A public probe hit a login redirect before a full slide inventory was available, so the image and OCR path is not built.
+- **Public posts only.** No authenticated retrieval; private or removed posts stay blocked.
+- **Evidence has gaps.** Whisper mishears names, and OCR can miss or misread brief on-screen text (up to 24 frames per video, from scene changes plus sparse sampling). OCR locates text; confirm exact wording in the frame. Notes are meant to be reviewed, not trusted.
+- **One user, one Mac.** No scheduler, service, database or model API. Nothing runs unless I run it.
+- **No usage numbers here.** This README does not claim how many videos have been processed or how good the notes are; that has not been measured.
+- **Live path is untested in CI.** Retrieval depends on platforms that change; the tests pin the policy around it, not the platforms.
+
+## Next
+
+- Carousel support, if a complete public slide inventory becomes retrievable.
+- A small measured review: of the notes produced, how many I kept, skipped or acted on.
+- An offline end-to-end test that runs preparation against a tiny local video file.
+
+## Repository
+
+- `process.py`: queue, retrieval, local transcription, frame sampling, note parsing, the publisher.
+- `prompts/triage.md`: the evidence and publication contract the reviewing agent follows.
+- `tests/`: the offline suite. `examples/`: the fixture and its published output.
+- `docs/setup.md`: runtime, vault, Shortcut and recovery details.
