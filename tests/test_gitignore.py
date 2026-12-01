@@ -88,7 +88,7 @@ class GitIgnoreTests(unittest.TestCase):
             '.gitignore', '.python-version', 'README.md', 'docs/setup.md',
             'process.py', 'requirements.txt', 'prompts/triage.md',
             'tests/test_process.py', 'tests/test_live.py', 'tests/test_media.py',
-            'tests/test_gitignore.py', 'docs/architecture.md',
+            'tests/test_gitignore.py', 'docs/ARCHITECTURE.md',
             'tests/fixtures/synthetic-source.json',
         ]
         self.assertEqual(self.ignored(paths), set())
