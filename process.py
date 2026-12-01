@@ -278,7 +278,6 @@ def resolve_tiktok_short(url: str, request: Callable, *, resolver: Callable = pu
         return {'kind': 'network'}
     except (ValueError, KeyError, TypeError):
         return {'kind': 'unsafe-redirect'}
-    return {'kind': 'unsafe-redirect'}
 
 
 def read_snapshot(path: Path) -> list[dict]:
