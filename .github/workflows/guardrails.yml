@@ -1,0 +1,60 @@
+# Managed by michaelportale/guardrails (sync.sh). Do not edit here; edit guardrails and re-sync.
+name: guardrails
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: |
+          v=8.30.1
+          f=gitleaks_${v}_linux_x64.tar.gz
+          curl -sSLo "$f" "https://github.com/gitleaks/gitleaks/releases/download/v${v}/${f}"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $f" | sha256sum -c -
+          tar -xzf "$f" gitleaks && sudo mv gitleaks /usr/local/bin/ && rm -f "$f"
+
+      - name: Work out the commit range
+        id: range
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            base=$PR_BASE; head=$PR_HEAD
+          else
+            head=$AFTER; base=$BEFORE
+            if [ -z "$base" ] || [ "$base" = 0000000000000000000000000000000000000000 ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+              # New branch or rewritten history: check what it adds over the default branch.
+              base=$(git merge-base "origin/$DEFAULT" "$head" 2>/dev/null || true)
+            fi
+          fi
+          if [ -n "$base" ] && [ "$base" = "$head" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "No new commits to check."; exit 0
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"; echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "Checking ${base:-<root>}..$head"
+
+      - name: Run guard
+        if: steps.range.outputs.skip != 'true'
+        env:
+          PERSONAL_DENYLIST: ${{ secrets.PERSONAL_DENYLIST }}
+          # Fork PRs get no secrets; require the denylist everywhere else.
+          REQUIRE_DENYLIST: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && '0' || '1' }}
+        run: bash .github/guardrails/guard.sh range "${{ steps.range.outputs.base }}" "${{ steps.range.outputs.head }}"
