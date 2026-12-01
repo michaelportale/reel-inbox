@@ -18,7 +18,8 @@ I save short videos that claim to teach something useful: a tool, a prompt, a wo
    "timestamp | URL"   ----->     dedupes, picks at most 10 sources, oldest unseen first
    to inbox.md                    downloads each video (yt-dlp, no cookies, sequential)
    in the vault                   transcribes locally (mlx-whisper, offline)
-                                  samples timestamped frames (ffmpeg)
+                                  samples timestamped frames (ffmpeg), reads on-screen
+                                    text with Apple Vision OCR, links up to five related notes
                                   writes a manifest: "prepared evidence"
                                          |
                                          v
@@ -53,7 +54,7 @@ What this is not: a transaction. Publication writes several files in sequence, a
 
 ## Running it
 
-Needs Apple Silicon (the transcription backend is MLX), Python 3.12, and ffmpeg/ffprobe on `PATH`. Full setup, including the iOS Shortcut and the local config file, is in [docs/setup.md](docs/setup.md).
+Needs Apple Silicon (the transcription backend is MLX), Python 3.12, ffmpeg/ffprobe on `PATH`, and the macOS Swift toolchain to build the local OCR helper (`tools/vision_ocr.swift`, one `swiftc` command in the setup guide). Full setup, including the iOS Shortcut and the local config file, is in [docs/setup.md](docs/setup.md).
 
 ```sh
 python -m venv .venv
@@ -68,7 +69,7 @@ python -m venv .venv
 
 Configuration, models, downloaded media, transcripts and generated notes stay local and are ignored by Git.
 
-Transcription is local. Triage is not: whatever the reviewing agent reads (transcripts, selected frames) is sent to that agent's provider.
+Transcription and OCR are local. Triage is not: whatever the reviewing agent reads (transcripts, OCR text, selected frames, and excerpts of related earlier notes, including Human notes) is sent to that agent's provider.
 
 ## Tests
 
@@ -76,13 +77,13 @@ Transcription is local. Triage is not: whatever the reviewing agent reads (trans
 .venv/bin/python -m unittest discover -s tests
 ```
 
-77 tests, all offline: simulated sources and fake subprocess and network boundaries, no platform requests and no model downloads. They cover queue order and fairness, retry escalation, note parsing and the write gate, digest history, storage budgets, redirect validation, the ignore rules for private data, and the committed example. CI runs them on every push and pull request. Only PyYAML is needed to run them.
+The tests are all offline: simulated sources and fake subprocess and network boundaries, no platform requests and no model downloads. They cover queue order and fairness, retry escalation, note parsing and the write gate, digest history and the digest status footer, OCR and related-note matching, storage budgets, redirect validation, the ignore rules for private data, and the committed example. CI runs them on every push and pull request. Only PyYAML is needed to run them.
 
 ## Limits
 
 - **Videos only.** Image and mixed carousels are recorded as `not-video`. A public probe hit a login redirect before a full slide inventory was available, so the image and OCR path is not built.
 - **Public posts only.** No authenticated retrieval; private or removed posts stay blocked.
-- **Evidence has gaps.** Whisper mishears names, and frames sampled every ten seconds or more can miss on-screen text that appears briefly. Notes are meant to be reviewed, not trusted.
+- **Evidence has gaps.** Whisper mishears names, and OCR can miss or misread brief on-screen text (up to 24 frames per video, from scene changes plus sparse sampling). OCR locates text; confirm exact wording in the frame. Notes are meant to be reviewed, not trusted.
 - **One user, one Mac.** No scheduler, service, database or model API. Nothing runs unless I run it.
 - **No usage numbers here.** This README does not claim how many videos have been processed or how good the notes are; that has not been measured.
 - **Live path is untested in CI.** Retrieval depends on platforms that change; the tests pin the policy around it, not the platforms.

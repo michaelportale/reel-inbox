@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import process as p
+from test_visual_text import fixture_visual_command, install_stub_vision
 from test_process import capture, NOW
 
 
@@ -17,6 +18,7 @@ class AdapterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             c = {'source_id': 'instagram-A', 'retrieval_url': 'https://instagram.com/reel/A/'}
+            install_stub_vision(root)
             first = p.PublicInstagramAdapter(root, root/'model', 'run1')
             calls = []
             def command(cmd, **kwargs):
@@ -31,8 +33,8 @@ class AdapterTests(unittest.TestCase):
                         Path(cmd[-1]).write_text('{\"text\":')
                         return subprocess.CompletedProcess(cmd, 1, '', 'temporary local failure')
                     Path(cmd[-1]).write_text('{"text":"speech","segments":[{"start":0,"end":1,"text":"speech"}]}')
-                if cmd[0] == 'ffmpeg':
-                    Path(cmd[-1]).write_bytes(b'frame')
+                if result := fixture_visual_command(cmd):
+                    return result
                 return subprocess.CompletedProcess(cmd, 0, '', '')
             with patch.object(first, '_metadata', return_value={'id': 'A', 'formats': [{}]}), patch('process.bounded_run', side_effect=command):
                 self.assertEqual(first.prepare(c)['kind'], 'local-transcription-error')
@@ -45,6 +47,7 @@ class AdapterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             c = {'source_id': 'instagram-A', 'retrieval_url': 'https://instagram.com/reel/A/'}
+            install_stub_vision(root)
             for run in ('run1', 'run2'):
                 adapter = p.PublicInstagramAdapter(root, root/'model', run)
                 with patch.object(adapter, '_metadata', return_value={'id': 'A'}) as metadata, patch('process.bounded_run', return_value=subprocess.CompletedProcess([], 1, '', 'HTTP Error 403')):

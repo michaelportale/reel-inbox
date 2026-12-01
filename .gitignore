@@ -24,7 +24,6 @@ id_ed25519*
 *.pfx
 
 # Private workspace instructions, requirements, and implementation history
-/AGENTS.md
 /CLAUDE.md
 /PRD.md
 /docs/superpowers/
@@ -66,6 +65,7 @@ breakdown*.json*
 breakdown*.md*
 breakdown*.txt*
 metadata.json*
+ocr.json*
 prepared.json*
 resume.json*
 download-complete.json*
@@ -107,3 +107,9 @@ download-complete.json*
 *.[hH][eE][iI][cC]
 *.[hH][eE][iI][fF]
 *.[aA][vV][iI][fF]
+
+# Docs allowlist: only these may be committed under docs/
+docs/*
+!docs/ARCHITECTURE.md
+!docs/CHANGELOG.md
+!docs/setup.md
