@@ -65,6 +65,7 @@ breakdown*.json*
 breakdown*.md*
 breakdown*.txt*
 metadata.json*
+ocr.json*
 prepared.json*
 resume.json*
 download-complete.json*

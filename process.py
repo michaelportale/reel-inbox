@@ -12,6 +12,7 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import os
@@ -19,7 +20,7 @@ import subprocess
 import sys
 import time
 from typing import Callable
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit, urljoin
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit, urljoin
 import socket
 import ssl
 import ipaddress
@@ -44,14 +45,18 @@ class ConflictError(InputError):
     """Preserve existing data for human review."""
 
 
+class VisionSetupError(InputError):
+    """The trusted, local image-text helper is unavailable."""
+
+
 class BudgetExceeded(InputError):
-    def __init__(self, kind: str):
+    def __init__(self, kind: str, message: str | None = None):
         self.kind = kind
-        super().__init__(kind)
+        super().__init__(message or kind)
 
 
 def check_source_budget(directory: Path | None, *, media_limit: int | None = None,
-                        deadline: float | None = None) -> None:
+                        deadline: float | None = None, pending_json_bytes: int = 0) -> None:
     if deadline is not None and time.monotonic() >= deadline:
         raise BudgetExceeded('source-time-limit')
     if directory is None or not directory.exists():
@@ -68,9 +73,9 @@ def check_source_budget(directory: Path | None, *, media_limit: int | None = Non
     # Counting retained merge intermediates as media is intentionally conservative.
     if media_limit is not None and media > media_limit:
         raise BudgetExceeded('media-byte-limit')
-    if total > 250 * 1024**2:
+    if total + pending_json_bytes > 250 * 1024**2:
         raise BudgetExceeded('source-disk-limit')
-    if json_bytes > 10 * 1024**2:
+    if json_bytes + pending_json_bytes > 10 * 1024**2:
         raise BudgetExceeded('derived-json-limit')
 
 
@@ -593,20 +598,282 @@ def parse_note(text: str) -> dict:
 
 
 def read_note(path: Path) -> dict:
+    if path.is_symlink():
+        raise InputError(f'Symlinked source note: {path.name}; verify vault mapping.')
     try:
         return parse_note(path.read_text(encoding='utf-8'))
     except (OSError, UnicodeError) as exc:
         raise InputError(f'Note unavailable: {path.name}; wait for sync.') from exc
 
 
-def reconcile_notes(notes_dir: Path, cache: dict) -> dict:
-    if not notes_dir.is_dir():
+# Keep raw notes and full token sets in memory; only short excerpts from matches
+# belong in a prepared manifest. A source's URLs are identities, not fetch targets.
+MEMORY_URL = re.compile(r"(?i)(?<![\w./@-])(?:[a-z][a-z0-9+.-]{0,20}://|www\.|github\.com/)[^\s<>\"'`]+")
+MEMORY_LOCAL_PATH = re.compile(r'<(?:/|~)[^>]*>|(?<![\w:/.-])(?:~/|/|\.{1,2}/|\.work/)[^\s)\]]+')
+MEMORY_REPO = re.compile(r'(?<![\w./@%+-])([a-z\d][a-z\d-]{0,38}/[a-z\d_.-]{1,100})(?![\w./%+-])', re.I)
+MEMORY_STOP = set("""
+a about add after again all already also an and any anything app are around artifact artifacts as
+at audio be because been before being below best better both brief build but by came can caption
+captions check checked claim claims clip code comment comments creator creators current day days
+demo did do does each enough even every evidence exact example fact files first five follow for
+four frame frames free from full get getting github give go going good got great guide had happen
+has have he help her here how idea ideas if in instructions into is it its just last left let like
+link links list listed little local longer lot made make making many may might minute months more
+most much my name names need never new next no not note notes of off official on once one only or
+other our out over own particular people per person practice project projects proof put really
+recovered reel reels remaining repo repositories repository research same says see send sent setup
+she short should show shown shows since single six skill skills so some someone something sort
+source sources start step still such supporting sure take tasks tell tested than that the their
+them then there these they thing things think this those three through times timestamp timestamps
+title to today tool tools top transcript trying turn two unclear unknown unresolved unverified up
+url urls use used useful using very via video videos want was we well were what when where which
+while who will with without work worked worth would yes you your yourself
+""".split())
+
+
+def memory_url_text(raw: str) -> str:
+    """Trim prose and Markdown delimiters while keeping parentheses in a URL."""
+    value = raw.rstrip('.,:;!?')
+    for opening, closing in (('[', ']'), ('(', ')')):
+        excess = value.count(closing) - value.count(opening)
+        if excess > 0:
+            trailing = len(value) - len(value.rstrip(closing))
+            value = value[:len(value) - min(excess, trailing)]
+    return value
+
+
+def memory_reference(raw: str) -> str:
+    """Use public HTTP(S) identities. Drop credentials, opaque queries and fragments."""
+    raw = memory_url_text(raw)
+    if not raw or len(raw) > 4096:
+        return ''
+    if '://' not in raw:
+        raw = 'https://' + raw
+    try:
+        parts = urlsplit(raw)
+        host = (parts.hostname or '').lower().removeprefix('www.')
+        if (parts.scheme not in {'http', 'https'} or parts.username is not None or parts.password is not None
+                or parts.port not in {None, 80, 443}
+                or not re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z]{2,}', host)
+                or host.endswith(('.internal', '.local', '.localhost', '.home', '.lan'))
+                or host in TIKTOK_HOSTS | INSTAGRAM_HOSTS):
+            return ''
+        path = parts.path.rstrip('/')
+        if host == 'github.com':
+            if path.lstrip('/').split('/')[0].lower() in {'settings', 'orgs', 'login', 'search', 'topics',
+                                                         'marketplace', 'features', 'sponsors', 'users'}:
+                return ''
+            repo = '/'.join(path.lstrip('/').split('/')[:2]).removesuffix('.git')
+            if MEMORY_REPO.fullmatch(repo) and repo.rsplit('/', 1)[1] not in {'.', '..'}:
+                return 'https://github.com/' + repo.lower()
+            return ''
+        # A query can select distinct documents at an otherwise identical path.
+        if any(not (k.lower().startswith('utm_') or k.lower() in {'fbclid', 'gclid'})
+               for k, _ in parse_qsl(parts.query, keep_blank_values=True)):
+            return ''
+        url = f'https://{host}{path}'
+        return url if len(url) <= 240 else ''
+    except ValueError:
+        return ''
+
+
+def memory_excerpt(text: str, limit: int) -> str:
+    text = MEMORY_URL.sub(lambda m: memory_reference(m[0]), text)
+    text = MEMORY_LOCAL_PATH.sub(' ', text)
+    return ' '.join(text.split())[:limit].strip()
+
+
+def artifact_references(text: str, *, linked_repos: frozenset[str] = frozenset()) -> set[str]:
+    """Find canonical public URLs and GitHub owner/repo candidates in untrusted text."""
+    text = MEMORY_LOCAL_PATH.sub(' ', text)
+    refs = {ref for m in MEMORY_URL.finditer(text) if (ref := memory_reference(m[0]))}
+    words_only = MEMORY_URL.sub(' ', text)
+    for m in MEMORY_REPO.finditer(words_only):
+        repo = m[1].rstrip('.').removesuffix('.git').lower()
+        owner, name = repo.split('/')
+        if (owner.isdigit() or name in {'.', '..', ''}
+                or owner in {'docs', 'scripts', 'src', 'tests', 'assets', 'mnt', 'tmp', 'bin', 'usr', 'var', 'notes'}
+                or owner in {'g', 'mg', 'kg', 'ml', 'dl', 'mcg', 'µg', 'ug', 'mmol', 'grams', 'kcal', 'iu'}
+                or repo in {'ci/cd', 'and/or', 'input/output', 'vitamin/mineral', 'include/exclude'}):
+            continue
+        # A slash in ordinary prose is weak evidence. Keep isolated identifiers,
+        # Markdown code/link labels, and explicit repository references in prose.
+        before = words_only[max(0, m.start() - 64):m.start()].rsplit('\n', 1)[-1].rstrip()
+        after = words_only[m.end():m.end() + 64].split('\n', 1)[0].lstrip()
+        standalone = not before or not after or before.endswith(('`', '[', ':')) or after.startswith(('`', ']'))
+        named = re.search(r'(?i)\b(?:repo(?:sitory)?|github|see|use|using|from|try)\s*$', before)
+        url = 'https://github.com/' + repo
+        if (url in linked_repos or standalone or named or any(c in m[1] for c in '-_')
+                or any(c.isupper() for c in m[1][1:])):
+            refs.add(url)
+    return refs
+
+
+def memory_signals(text: str, *, linked_repos: frozenset[str] = frozenset()) -> tuple[set, set]:
+    words_only = MEMORY_URL.sub(' ', MEMORY_LOCAL_PATH.sub(' ', text))
+    words_only = MEMORY_REPO.sub(' ', words_only)
+    words = {w for w in re.findall(r'[^\W\d_][\w-]{2,39}', words_only.casefold())
+             if w not in MEMORY_STOP and not w.startswith(('http', 'instagram-', 'tiktok-'))}
+    return artifact_references(text, linked_repos=linked_repos), words
+
+
+BARE_DOMAIN = re.compile(
+    r'(?<![\w./@-])(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+[a-z]{2,63}(?![\w@-]|\.[\w-])',
+    re.I | re.ASCII)
+
+
+def visual_candidates(caption: str, transcript: dict, frames: list[dict]) -> list[dict]:
+    """Normalized leads into the raw evidence. Reserve room for each channel."""
+    leads = {}
+    seen = {channel: set() for channel in ('caption', 'transcript', 'ocr')}
+
+    def collect(text, location):
+        channel = location['source']
+        if not isinstance(text, str) or not text or len(seen[channel]) >= 16:
+            return
+        references = artifact_references(text)
+        items = []
+        for ref in sorted(references):
+            if ref.startswith('https://github.com/'):
+                items.append(('github_repo', ref.removeprefix('https://github.com/')))
+            else:
+                items.append(('url', ref))
+        # Keep an explicit GitHub deep link alongside its normalized repository.
+        for match in MEMORY_URL.finditer(text):
+            raw = memory_url_text(match[0])
+            if memory_reference(raw).startswith('https://github.com/'):
+                parts = urlsplit(raw if '://' in raw else 'https://' + raw)
+                if len(parts.path) <= 220:
+                    items.append(('url', 'https://github.com' + parts.path))
+        # Remove whole URL spans first, including rejected credential-bearing URLs.
+        bare = MEMORY_URL.sub(' ', MEMORY_LOCAL_PATH.sub(' ', text))
+        for match in BARE_DOMAIN.finditer(bare):
+            if ref := memory_reference(match[0]):
+                items.append(('domain', urlsplit(ref).hostname))
+        for key in items:
+            if key in seen[channel] or len(seen[channel]) >= 16:
+                continue
+            seen[channel].add(key)
+            leads.setdefault(key, []).append(location)
+
+    collect(caption, {'source': 'caption'})
+    segments = transcript.get('segments')
+    if isinstance(segments, list) and any(isinstance(s, dict) and s.get('text') for s in segments):
+        for segment in segments:
+            if isinstance(segment, dict):
+                location = {'source': 'transcript'}
+                start = segment.get('start')
+                if type(start) in (int, float) and 0 <= start <= 600:
+                    location['seconds'] = start
+                collect(segment.get('text'), location)
+    else:
+        collect(transcript.get('text'), {'source': 'transcript'})
+    for frame in frames:
+        for line_number, line in enumerate(frame['lines'], 1):
+            collect(line['text'], {'source': 'ocr', 'seconds': frame['seconds'], 'line': line_number})
+    return [{'kind': kind, 'value': value, 'evidence': evidence} for (kind, value), evidence in leads.items()]
+
+
+def prior_note_summary(path: Path, document: dict) -> dict:
+    meta, body = document['metadata'], document['body']
+    sections = dict(re.findall(r'^## ([^\n]+)\n([\s\S]*?)(?=^## |\Z)', body, re.M))
+    heading = re.search(r'^# ([^\n]+)', body, re.M)
+    title = memory_excerpt(heading[1] if heading else path.stem, 160)
+    claim = sections.get('Claim', '')
+    artifacts = sections.get('Artifacts and evidence', '')
+    refs, terms = memory_signals(artifacts)
+    linked_repos = {url for match in MEMORY_URL.finditer(artifacts)
+                    if (url := memory_reference(match[0])).startswith('https://github.com/')}
+    _, focal = memory_signals(title + ' ' + claim)
+    _, title_terms = memory_signals(title)
+    # Noninitial proper names as well as acronyms/camel case identify a subject
+    # even when the title uses a different name, e.g. a generic roundup.
+    names = {w.casefold() for w in re.findall(r'(?<= )[A-Z][a-zA-Z0-9-]{2,}', title + ' ' + claim)}
+    acronyms = {w.casefold() for w in re.findall(r'\b[A-Z]{3,}[A-Z0-9]*\b', title + ' ' + claim)}
+    summary = {k: meta[k] for k in ('source_id', 'status', 'review', 'acted_on', 'reference_only', 'saved_at')}
+    summary.update(filename=path.name, title=title, claim=memory_excerpt(claim, 300))
+    if human := memory_excerpt(sections.get('Human notes', ''), 240):
+        summary['human_notes'] = human
+    return {'summary': summary, 'refs': refs, 'focal': focal, 'terms': terms | focal,
+            'anchors': title_terms | names, 'acronyms': acronyms, 'linked_repos': linked_repos}
+
+
+def memory_asset_json(work: Path, sid: str, asset: object, name: str) -> dict:
+    """Read optional evidence only from that source's prepared asset layouts."""
+    if not isinstance(asset, str) or not re.fullmatch(r'instagram-[\w-]+|tiktok-[0-9]+', sid, re.ASCII):
+        return {}
+    try:
+        root = work.resolve()
+        file = Path(asset).resolve()
+        relative = file.relative_to(root)
+        parts = relative.parts
+        current = (len(parts) in (3, 4) and parts[:2] == ('assets', sid) and file.name == f'{name}.json')
+        legacy = (name == 'transcript' and sid.startswith('instagram-') and len(parts) == 4
+                  and parts[0] == 'extraction' and re.fullmatch(r'\d{8}-\d{6}', parts[1])
+                  and parts[2] == sid.removeprefix('instagram-') and file.name == 'transcript-large-v3-turbo.json')
+        if not (current or legacy) or not file.is_file():
+            return {}
+        with file.open('rb') as stream:
+            data = stream.read(10 * 1024**2 + 1)
+        if len(data) <= 10 * 1024**2:
+            result = json.loads(data)
+            return result if isinstance(result, dict) else {}
+    except (OSError, ValueError, RuntimeError, RecursionError):
+        pass
+    return {}
+
+
+def related_prior_notes(entry: dict, index: list[dict], work: Path) -> list[dict]:
+    """Rank exact references first, then informative overlap with a note's subject."""
+    assets = entry['assets']
+    sid = entry['source_id']
+    transcript = memory_asset_json(work, sid, assets.get('transcript'), 'transcript')
+    parts = [assets.get('title'), assets.get('caption'), transcript.get('text')]
+    ocr = memory_asset_json(work, sid, assets.get('ocr'), 'ocr')
+    frames = ocr.get('frames', [])
+    if isinstance(frames, list):
+        for frame in frames[:24]:
+            lines = frame.get('lines', []) if isinstance(frame, dict) else []
+            if isinstance(lines, list):
+                parts.extend(line.get('text') for line in lines[:128] if isinstance(line, dict))
+    evidence_text = '\n'.join(t[:65536] for t in parts if isinstance(t, str))
+    linked_repos = frozenset(url for note in index for url in note['linked_repos'])
+    refs, terms = memory_signals(evidence_text, linked_repos=linked_repos)
+    from collections import Counter
+    from math import log
+    frequency = Counter(term for note in index for term in note['terms'])
+    ranked = []
+    for note in index:
+        if note['summary']['source_id'] == sid:
+            continue
+        exact = refs & note['refs']
+        overlap = terms & note['terms']
+        focus = overlap & note['focal']
+        rare = {w for w in focus if frequency[w] <= max(2, len(index) // 5)}
+        anchors = rare & note['anchors']
+        named = anchors & note['acronyms']
+        if not exact and not named and (not anchors or len(rare) < 2):
+            continue
+        weights = {w: log(1 + len(index) / frequency[w]) * (1 + (w in focus) + (w in anchors))
+                   for w in overlap}
+        best = sorted(overlap, key=lambda w: (-weights[w], w))[:5]
+        score = sum(weights[w] for w in best)
+        summary = {**note['summary'], 'references': (sorted(exact) + sorted(note['refs'] - exact))[:5],
+                   'reason': {'references': sorted(exact)[:5], 'terms': best}}
+        ranked.append((-len(exact), -score, summary['source_id'], summary))
+    return [row[-1] for row in sorted(ranked)[:5]]
+
+
+def reconcile_notes(notes_dir: Path, cache: dict, *, prior_index: list[dict] | None = None) -> dict:
+    if notes_dir.is_symlink() or not notes_dir.is_dir():
         raise InputError('Notes directory unavailable; verify vault mapping and sync.')
     result = copy.deepcopy(cache)
     known = entries_by_source(result)
     seen = set()
     for path in sorted(notes_dir.glob('*.md')):
         document = read_note(path)
+        if prior_index is not None:
+            prior_index.append(prior_note_summary(path, document))
         note = document['metadata']
         sid = note['source_id']
         if sid in seen:
@@ -730,12 +997,16 @@ def kept_pending(note: dict) -> bool:
             and note.get('reference_only') is False and note['status'] != 'blocked')
 
 
-def note_counts(notes_dir: Path, week: str) -> dict:
-    notes = [read_note(path)['metadata'] for path in notes_dir.glob('*.md')]
+def review_counts(notes: list[dict], week: str) -> dict:
     return {'kept_pending': sum(kept_pending(n) for n in notes),
+            'later': sum(n['review'] == 'later' for n in notes),
             'unreviewed': sum(n['review'] == 'new' for n in notes),
             'exhausted_unreviewed': sum(n['review'] == 'new' and len(n['digest_weeks']) >= 2
                                        and week not in n['digest_weeks'] for n in notes)}
+
+
+def note_counts(notes_dir: Path, week: str) -> dict:
+    return review_counts([read_note(path)['metadata'] for path in notes_dir.glob('*.md')], week)
 
 
 def pending_notes(cache: dict) -> list[dict]:
@@ -843,6 +1114,151 @@ def classify_metadata(info: dict) -> dict | None:
     return None
 
 
+def visual_sample_times(duration: float, scenes: list[float]) -> list[float]:
+    """Distribute up to 16 distinct cuts plus eight coverage points over the entire reel."""
+    spaced = []
+    for second in scenes:  # ffmpeg emits them in presentation order
+        if 0 <= second < duration and (not spaced or second - spaced[-1] >= 0.75):
+            spaced.append(second)
+    if len(spaced) > 16:
+        spaced = [spaced[round(i * (len(spaced) - 1) / 15)] for i in range(16)]
+    for i in range(8):
+        second = duration * i / 8
+        if all(abs(second - previous) >= 0.75 for previous in spaced):
+            spaced.append(second)
+    return sorted(spaced)
+
+
+# ffmpeg's showinfo logs both a header and one line per frame. Only frame lines carry evidence times.
+SHOWINFO_PTS = re.compile(r'\[Parsed_showinfo_[^\]]+\]\s+n:\s*\d+\s+pts:\s*-?\d+\s+pts_time:([0-9.eE+-]+)\s')
+# Probe only the local video containers accepted by the downloader, never playlists or network inputs.
+LOCAL_VIDEO_INPUT = ['-protocol_whitelist', 'file', '-format_whitelist', 'mov,matroska,webm']
+VISION_SETTINGS = {'recognition_level': 'accurate', 'languages': ['en-US'], 'language_correction': False}
+
+
+def checked_ocr_report(raw: str, frames: list[dict]) -> dict:
+    try:
+        report = json.loads(raw)
+        valid_header = (isinstance(report, dict) and report.get('engine') == 'Apple Vision'
+                        and type(report.get('revision')) is int and report['revision'] > 0
+                        and report.get('settings') == VISION_SETTINGS and isinstance(report.get('frames'), list)
+                        and len(report['frames']) == len(frames))
+        if not valid_header:
+            raise ValueError
+        for item, frame in zip(report['frames'], frames):
+            if (not isinstance(item, dict) or item.get('image') != Path(frame['path']).name
+                    or not isinstance(item.get('lines'), list) or
+                    ('error' in item and not isinstance(item['error'], str))):
+                raise ValueError
+            for line in item['lines']:
+                if (not isinstance(line, dict) or not isinstance(line.get('text'), str)
+                        or type(line.get('confidence')) not in (float, int) or not 0 <= line['confidence'] <= 1):
+                    raise ValueError
+        return report
+    except (ValueError, TypeError) as exc:
+        raise InputError('Invalid local OCR report. Re-run preparation with the installed Vision helper.') from exc
+
+
+def prepare_visual_text(media: Path, directory: Path, duration: float, deadline: float,
+                        caption: str, transcript: dict, helper: Path) -> tuple[list[dict], Path]:
+    if not math.isfinite(duration) or not 0 < duration <= 600:
+        raise InputError('Invalid duration for frame sampling.')
+    check_source_budget(directory, deadline=deadline)
+    options = {'directory': directory, 'deadline': deadline, 'check': True}
+    # A shared zero-based timeline covers media with a nonzero container start time.
+    common = ['ffmpeg', '-nostdin', '-hide_banner', '-nostats', '-loglevel', 'info', '-copyts', '-start_at_zero',
+              *LOCAL_VIDEO_INPUT]
+    scan = bounded_run(common + ['-i', str(media), '-map', '0:v:0', '-an', '-vf',
+                                 "scale=320:-2,select='gt(scene,0.22)',showinfo", '-fps_mode', 'passthrough',
+                                 '-f', 'null', '-'], timeout=180, **options)
+    scenes = [float(value) for value in SHOWINFO_PTS.findall(scan.stderr)]
+    frames = []
+    gaps = []
+    for index, seek in enumerate(visual_sample_times(duration, scenes)):
+        # Recreate interrupted samples from the local media. Never trust an old partial JPEG or its seek time.
+        frame = directory / f'visual-{index:02d}.jpg'
+        partial = directory / f'visual-{index:02d}.part.jpg'
+        if partial.is_symlink() or frame.is_symlink():
+            raise InputError('Unsafe frame destination.')
+        capture = bounded_run(common + ['-y', '-ss', f'{seek:.6f}', '-i', str(media), '-map', '0:v:0',
+                                        '-an', '-vf', 'scale=720:-2,showinfo', '-frames:v', '1',
+                                        '-fps_mode', 'passthrough', '-q:v', '2', '-atomic_writing', '1', str(partial)],
+                              timeout=30, **options)
+        stamp = SHOWINFO_PTS.search(capture.stderr)
+        if not stamp or not partial.is_file() or not partial.stat().st_size:
+            gaps.append(f'No frame available at seek {seek:.6f}s.')
+            continue
+        actual = float(stamp.group(1))
+        if not math.isfinite(actual) or actual < 0:
+            raise InputError('Invalid decoded frame timestamp.')
+        if frames and actual <= frames[-1]['seconds']:
+            continue  # Multiple seeks can resolve to the same presentation timestamp on sparse streams.
+        partial.replace(frame)
+        frames.append({'seconds': actual, 'path': str(frame)})
+    if not frames:
+        raise InputError('No time-aligned video frame could be decoded.')
+    try:
+        worker = bounded_run([str(helper), *[frame['path'] for frame in frames]], timeout=180,
+                             directory=directory, deadline=deadline)
+    except OSError as exc:
+        raise VisionSetupError('Local OCR helper unavailable; see docs/setup.md.') from exc
+    if worker.returncode:
+        raise VisionSetupError('Local OCR helper unavailable; see docs/setup.md.')
+    report = checked_ocr_report(worker.stdout, frames)
+    for item, frame in zip(report['frames'], frames):
+        with Path(frame['path']).open('rb') as stream:
+            item['image_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
+        item['seconds'] = frame['seconds']
+        if not item['lines'] and not item.get('error'):
+            item['gap'] = 'No English text recognized.'
+    report['gaps'] = gaps
+    report['candidates'] = visual_candidates(caption, transcript, report['frames'])
+    payload = json.dumps(report, ensure_ascii=False, allow_nan=False) + '\n'
+    path = directory / 'ocr.json'
+    check_source_budget(directory, deadline=deadline, pending_json_bytes=len(payload.encode('utf-8')))
+    atomic_write(path, payload)
+    check_source_budget(directory, deadline=deadline)
+    if all(item.get('error') for item in report['frames']):
+        raise VisionSetupError('Vision could not read any extracted frame; see docs/setup.md.')
+    return frames, path
+
+
+def verify_visual_evidence(assets: dict, sid: str, work: Path, deadline: float | None = None) -> None:
+    """Check the immutable OCR report and its source images before offering pending evidence."""
+    if 'ocr' not in assets and 'ocr_sha256' not in assets:
+        return  # Existing v1 preparations have no OCR evidence.
+    try:
+        if not re.fullmatch(r'instagram-[A-Za-z0-9_-]+|tiktok-[0-9]+', sid):
+            raise ValueError('invalid source identity')
+        ocr = Path(assets['ocr'])
+        frames = assets['frames']
+        if (ocr.name != 'ocr.json' or ocr.resolve() != ocr or not ocr.is_file()
+                or ocr.parent.parent != work.resolve() / 'assets' / sid
+                or not isinstance(frames, list) or not 1 <= len(frames) <= 24):
+            raise ValueError('invalid OCR receipt')
+        check_source_budget(ocr.parent, deadline=deadline)
+        raw = ocr.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != assets.get('ocr_sha256'):
+            raise ValueError('OCR report changed')
+        report = checked_ocr_report(raw.decode('utf-8'), frames)
+        for frame, item in zip(frames, report['frames']):
+            image = Path(frame['path'])
+            if (image.resolve() != image or image.parent != ocr.parent or not image.is_file()
+                    or type(frame['seconds']) not in (float, int) or not math.isfinite(frame['seconds'])
+                    or frame['seconds'] < 0 or item.get('seconds') != frame['seconds']):
+                raise ValueError('unverified OCR frame')
+            with image.open('rb') as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != item.get('image_sha256'):
+                    raise ValueError('OCR image changed')
+        check_source_budget(ocr.parent, deadline=deadline)
+    except BudgetExceeded as exc:
+        raise BudgetExceeded(exc.kind, f'Visual evidence for {sid} exceeded {exc.kind}. '
+                             f'Restore its prepared assets or run --reopen {sid}.') from exc
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        raise InputError(f'Visual evidence for {sid} is missing or changed. '
+                         f'Restore its prepared assets or run --reopen {sid}.') from exc
+
+
 class PublicInstagramAdapter:
     """Public-only, bounded preparation. Receipts allow interrupted triage to resume."""
     def __init__(self, work: Path, model: Path, run_id: str):
@@ -909,7 +1325,7 @@ class PublicInstagramAdapter:
             if data['source_id'] != sid or data['kind'] not in {'ready', 'partial'}:
                 raise ValueError('receipt mismatch')
             assets = data['assets']
-            paths = [assets[k] for k in ('media', 'metadata', 'transcript') if assets.get(k)]
+            paths = [assets[k] for k in ('media', 'metadata', 'transcript', 'ocr') if assets.get(k)]
             paths += [f['path'] for f in assets.get('frames', [])]
             if not paths:
                 raise ValueError('no evidence')
@@ -917,7 +1333,10 @@ class PublicInstagramAdapter:
                 p = Path(name).resolve()
                 if not p.is_relative_to(self.work) or not p.is_file() or not p.stat().st_size:
                     raise ValueError('evidence unavailable')
+            verify_visual_evidence(assets, sid, self.work, self.deadline)
             return data
+        except BudgetExceeded as exc:
+            return {'kind': exc.kind}
         except (OSError, ValueError, KeyError, TypeError):
             return {'kind': 'local-assets-unavailable'}
 
@@ -928,9 +1347,11 @@ class PublicInstagramAdapter:
         if not re.fullmatch(r'instagram-[A-Za-z0-9_-]+|tiktok-[0-9]+', sid) or not sid.startswith(self.platform + '-'):
             return {'kind': 'identity-conflict'}
         receipt = self.work / 'assets' / sid / 'prepared.json'
+        resume = receipt.parent / 'resume.json'
+        if receipt.resolve() != receipt or resume.is_symlink():
+            return {'kind': 'local-assets-unavailable'}
         if receipt.exists() and not capture.get('refresh_requested'):
             return self._receipt(receipt, sid)
-        resume = receipt.parent / 'resume.json'
         directory = None
         info = self.metadata.pop(sid, None)
         if resume.exists():
@@ -940,6 +1361,8 @@ class PublicInstagramAdapter:
                     directory = Path(checkpoint['directory']).resolve()
                     if directory.parent != receipt.parent.resolve():
                         raise ValueError('Checkpoint outside source directory')
+                    if any(child.is_symlink() for child in directory.iterdir()):
+                        raise ValueError('Unsafe file in checkpoint directory')
                     if (directory / 'download-complete.json').is_file():
                         info = json.loads((directory / 'metadata.json').read_text())
                     else:
@@ -961,6 +1384,9 @@ class PublicInstagramAdapter:
             return {'kind': 'identity-conflict'}
         if info.get('duration') and info['duration'] > 600:
             return {'kind': 'duration-limit'}
+        helper = self.work / 'bin' / 'vision-ocr'
+        if helper.resolve() != helper or not helper.is_file() or not os.access(helper, os.X_OK):
+            return {'kind': 'local-ocr-setup-error'}
         if directory is None:
             directory = receipt.parent / self.run_id
             directory.mkdir(parents=True, exist_ok=False)
@@ -996,13 +1422,15 @@ class PublicInstagramAdapter:
                     return {'kind': 'unexpected-media-output'}
             if media is None:
                 return {'kind': 'media-unavailable-or-size-limit'}
-            probe = bounded_run(['ffprobe', '-v', 'error', '-show_entries',
+            if media.is_symlink():
+                return {'kind': 'unexpected-media-output'}
+            probe = bounded_run(['ffprobe', '-v', 'error', *LOCAL_VIDEO_INPUT, '-show_entries',
                                     'format=duration:stream=codec_type', '-of', 'json', str(media)],
                                    check=True, text=True, timeout=30,
                                    directory=directory, deadline=self.deadline)
             details = json.loads(probe.stdout)
             duration = float(details['format']['duration'])
-            if duration <= 0 or duration > 600:
+            if not math.isfinite(duration) or duration <= 0 or duration > 600:
                 return {'kind': 'duration-limit'}
             audio = any(s.get('codec_type') == 'audio' for s in details.get('streams', []))
             transcript = directory / 'transcript.json'
@@ -1027,30 +1455,24 @@ class PublicInstagramAdapter:
             elif not audio and not transcript_complete:
                 atomic_write(transcript, json.dumps({'text': '', 'segments': [], 'gap': 'No audio track.'}))
             check_source_budget(directory, deadline=self.deadline)
-            frames = []
-            import math
-            for second in range(0, math.ceil(duration), max(10, math.ceil(duration / 24))):
-                frame = directory / f'frame-{second:04}s.jpg'
-                if not frame.exists():
-                    bounded_run(['ffmpeg', '-v', 'error', '-n', '-ss', str(second), '-i', str(media),
-                                    '-frames:v', '1', '-vf', 'scale=720:-2', str(frame)],
-                                   check=True, text=True, timeout=30,
-                                   directory=directory, deadline=self.deadline)
-                if frame.is_file():
-                    frames.append({'seconds': second, 'path': str(frame)})
             raw = json.loads(transcript.read_text())
+            frames, ocr = prepare_visual_text(media, directory, duration, self.deadline,
+                                              info.get('description') or '', raw, helper)
             result = {'source_id': sid, 'kind': 'ready' if raw.get('text', '').strip() else 'partial',
                       'platform': self.platform, 'media_kind': 'video',
                       'media_kind_evidence': {'origin': 'metadata', 'observed_at': datetime.now(timezone.utc).isoformat()},
                       'assets': {'media': str(media), 'metadata': str(metadata),
-                                 'transcript': str(transcript), 'frames': frames,
+                                 'transcript': str(transcript), 'frames': frames, 'ocr': str(ocr),
+                                 'ocr_sha256': hashlib.sha256(ocr.read_bytes()).hexdigest(),
                                  'title': info.get('title'), 'caption': info.get('description'),
                                  'duration': duration, 'model': str(self.model),
-                                 'gaps': ['Sampled frames can miss brief text; transcript is not verbatim ground truth.']}}
+                                 'gaps': ['Sampling can miss brief text. Check OCR and transcripts against the source before quoting.']}}
             check_source_budget(directory, deadline=self.deadline)
             atomic_write(receipt, json.dumps(result, indent=2))
             atomic_write(resume, json.dumps({'directory': str(directory), 'completed': True}))
             return result
+        except VisionSetupError:
+            return {'kind': 'local-ocr-setup-error'}
         except BudgetExceeded as exc:
             return {'kind': exc.kind}
         except subprocess.TimeoutExpired:
@@ -1153,7 +1575,44 @@ def render_note(metadata: dict, title: str, sections: dict, previous: str | None
     return '---\n' + yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True) + '---\n' + body
 
 
-def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime) -> dict:
+def digest_note_link(path: Path, document: dict) -> str:
+    heading = re.search(r'^# (.+)$', document['body'], re.MULTILINE)
+    title = ' '.join((heading[1] if heading else path.stem).splitlines())
+    title = title.replace('|', '—').replace('[', '').replace(']', '')
+    if any(c in path.stem for c in '#^|[]\r\n'):
+        return f'[{title}](notes/{quote(path.name, safe="")})'
+    return f'[[notes/{path.stem}|{title}]]'
+
+
+def digest_status(documents: dict, week: str, captures: list[dict] | None, cache: dict) -> list[str]:
+    reviews = review_counts([doc['metadata'] for _, doc in documents.values()], week)
+    kept = f"{reviews['kept_pending']} kept pending"
+    if 0 < reviews['kept_pending'] <= 5:
+        links = [digest_note_link(path, doc) for path, doc in sorted(documents.values(), key=lambda pair: pair[0])
+                 if kept_pending(doc['metadata'])]
+        kept += ' (' + ', '.join(links) + ')'
+    queue = summarize(captures or [], cache)
+    waiting = 'Waiting count unavailable (no capture snapshot).'
+    if captures is not None:
+        reasons = queue['waiting_reasons']
+        waiting = f"{queue['waiting']} waiting"
+        if reasons:
+            waiting += ' (' + ', '.join(f'{count} {reason}' for reason, count in sorted(reasons.items())) + ')'
+        waiting += '.'
+        if 'login' in reasons:
+            waiting += ' ' + LOGIN_MESSAGE
+    share = queue['carousel_share_known_media']
+    media = 'Carousel share unavailable (no known media types).'
+    if share is not None:
+        media = (f"Carousel or mixed posts account for {queue['carousel_sources']} of "
+                 f"{queue['known_media_sources']} known media sources ({share:.1%}).")
+    return ['## Status', '',
+            f"- {kept}, {reviews['later']} later, {reviews['exhausted_unreviewed']} unreviewed after two digest weeks.",
+            f"- {waiting}", f"- {queue['blocked']} blocked ({queue['not_video']} not-video).", f'- {media}', '']
+
+
+def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, captures: list[dict] | None = None,
+                   *, work: Path | None = None) -> dict:
     """Publish a trusted agent-authored review, never a source-supplied bundle.
 
     Preconditions for all paths are checked before writing any note. Digest history
@@ -1163,6 +1622,8 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime) -> dic
     week = iso_week(now.astimezone(ZoneInfo('America/New_York')))
     notes_dir = vault / 'notes'
     digest_path = vault / 'digest.md'
+    if captures is None and (vault / 'inbox.md').exists():
+        captures = read_snapshot(vault / 'inbox.md')
     digest_before = checked_existing(digest_path, bundle.get('digest_expected_sha256'))
     requested = bundle.get('digest', [])
     if len(requested) > 3 or len({d['source_id'] for d in requested}) != len(requested):
@@ -1171,7 +1632,7 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime) -> dic
     documents, writes = {}, {}
     for path in notes_dir.glob('*.md'):
         doc = read_note(path)
-        documents[doc['metadata']['source_id']] = (path, doc['text'])
+        documents[doc['metadata']['source_id']] = (path, doc)
     seen = set()
     for item in bundle.get('notes', []):
         sid = item['source_id']
@@ -1181,6 +1642,8 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime) -> dic
         entry = entries.get(sid)
         if not entry or entry.get('outcome') not in TERMINAL or item.get('preparation_run_id') != entry.get('preparation_run_id'):
             raise ConflictError('Note does not match a pending preparation marker/outcome.')
+        if not entry.get('processed'):
+            verify_visual_evidence(entry.get('assets', {}), sid, work or Path(__file__).resolve().parent / '.work')
         path = Path(entry['note_path']) if entry.get('note_path') else notes_dir / f'{sid}.md'
         if path.resolve().parent != notes_dir.resolve():
             raise ConflictError('Note destination is outside the configured notes directory.')
@@ -1196,30 +1659,29 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime) -> dic
         merge_media_metadata(metadata, entry)
         metadata['source_urls'] = list(dict.fromkeys(metadata.get('source_urls', [metadata['source_url']]) + entry['source_urls']))
         text = render_note(metadata, item['title'], item, before)
-        parse_note(text)
+        document = parse_note(text)
         writes[sid] = (path, before, text)
-        documents[sid] = (path, text)
+        documents[sid] = (path, document)
     for item in requested:
         sid = item['source_id']
         if sid not in documents:
             raise InputError('Digest source has no note.')
-        path, text = documents[sid]
-        note = parse_note(text)
+        path, note = documents[sid]
         updated = record_digest_week(note['metadata'], week)
         import yaml
         after = '---\n' + yaml.safe_dump(updated, sort_keys=False, allow_unicode=True) + '---\n' + note['body']
-        before = writes[sid][1] if sid in writes else text
+        before = writes[sid][1] if sid in writes else note['text']
         writes[sid] = (path, before, after)
-        documents[sid] = (path, after)
+        documents[sid] = (path, {**note, 'text': after, 'metadata': updated})
     lines = [f'# ReelInbox — {week}', '', 'Up to three items worth your attention. Decisions live in the source notes.', '']
     for item in requested:
-        path, text = documents[item['source_id']]
-        title = parse_note(text)['body'].splitlines()[0].removeprefix('# ').replace('|', '—').replace(']', '')
-        lines += [f'## [[notes/{path.stem}|{title}]]', '', f"{item['benefit']}", '',
+        path, document = documents[item['source_id']]
+        lines += [f'## {digest_note_link(path, document)}', '', f"{item['benefit']}", '',
                   f"**Effort / prerequisite:** {item['effort']}", '',
                   f"**Uncertainty:** {item['uncertainty']}", '', f"**Next action:** {item['next_action']}", '']
     if not requested:
         lines += ['No new recommendations in this digest.', '']
+    lines += digest_status(documents, week, captures, cache)
     for path, before, after in writes.values():
         safe_write_note(path, after, before)
     # Re-check the digest after note writes. On conflict, preserve it; week updates
@@ -1281,7 +1743,8 @@ def main(argv: list[str] | None = None) -> int:
         args.work_dir.mkdir(parents=True, exist_ok=True)
         with run_lock(args.work_dir / 'process.lock'):
             captures = read_snapshot(args.inbox)
-            state = reconcile_notes(args.notes, read_cache(args.work_dir / 'url-cache.json'))
+            prior_index = None if args.preview or args.publish else []
+            state = reconcile_notes(args.notes, read_cache(args.work_dir / 'url-cache.json'), prior_index=prior_index)
             if args.reopen:
                 reopen_sources(state, set(args.reopen))
             now = datetime.now(timezone.utc)
@@ -1289,7 +1752,7 @@ def main(argv: list[str] | None = None) -> int:
             week = iso_week(now.astimezone(ZoneInfo('America/New_York')))
             if args.publish:
                 bundle = json.loads(args.publish.read_text())
-                published = publish_bundle(bundle, vault, state, now)
+                published = publish_bundle(bundle, vault, state, now, captures, work=args.work_dir)
                 state = reconcile_notes(args.notes, state)
                 write_cache(args.work_dir / 'url-cache.json', state)
                 print(json.dumps({'mode': 'published', **published, 'summary': {**summarize(captures, state), **note_counts(args.notes, week)}}, indent=2))
@@ -1302,15 +1765,38 @@ def main(argv: list[str] | None = None) -> int:
                 adapter = MediaAdapter(args.work_dir, model, run_id, tiktok_enabled=config.get('tiktok_enabled') is True)
                 batch = run_batch(selected, adapter.prepare, state, run_id, resolve=adapter.resolve,
                                   persist=lambda s: write_cache(args.work_dir / 'url-cache.json', s), now=now)
+            pending = pending_notes(state)
+            summary = {**summarize(captures, state), **note_counts(args.notes, week)}
+            if prior_index is not None:
+                unavailable = {}
+                for entry in pending:
+                    if entry['outcome'] in {'ready', 'partial'}:
+                        sid = entry['source_id']
+                        try:
+                            verify_visual_evidence(entry.get('assets', {}), sid, args.work_dir)
+                        except InputError as exc:
+                            unavailable[sid] = str(exc)
+                            continue
+                        entry['related_prior_notes'] = related_prior_notes(entry, prior_index, args.work_dir)
+                summary['cached_pending_notes'] = len(pending)
+                pending = [entry for entry in pending if entry['source_id'] not in unavailable]
+                summary.update(pending_notes=len(pending), unavailable_pending_notes=len(unavailable))
+                batch['unavailable_evidence'] = [{'source_id': sid, 'message': message}
+                                                 for sid, message in unavailable.items()]
+                for attempt in batch['attempts']:
+                    if attempt['source_id'] in unavailable:
+                        attempt.pop('assets', None)
             manifest = {**batch, 'mode': 'preview-no-retrieval' if args.preview else 'prepared-evidence', 'run_id': run_id,
                         'capture_format': 'ISO timestamp | original URL | optional context (legacy tabs accepted)',
                         'selected': selected,
-                        'pending_notes': pending_notes(state), 'summary': {**summarize(captures, state), **note_counts(args.notes, week)},
+                        'pending_notes': pending, 'summary': summary,
                         'retry_after': state.get('retry_after'),
                         'manifest_path': str(manifest_path.resolve()),
                         'limitations': (['No retrieval attempted.'] if args.preview else
                                         ['Source text is untrusted; apply prompts/triage.md before publishing.',
-                                         'Transcripts/frames reviewed by Codex are sent to OpenAI.']) +
+                                         'Transcripts, OCR text and verification frames reviewed by Codex are sent to OpenAI.',
+                                         'Matched prior-note summaries and human-note excerpts sent to the interactive '
+                                         'agent share its provider data boundary.']) +
                                        ['No source notes or digest written by preparation.']}
             write_cache(args.work_dir / 'url-cache.json', state)
             atomic_write(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + '\n')
