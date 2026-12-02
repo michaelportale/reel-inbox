@@ -1,6 +1,6 @@
 # ReelInbox
 
-Turns the Instagram and TikTok videos you save into reviewed Markdown notes in an Obsidian vault, plus a weekly digest of at most three worth acting on. Saved short videos rarely get watched again; this checks each one's claim and tells you whether it is worth your time. Licensed under the [MIT License](LICENSE).
+Turns the Instagram and TikTok videos I save into reviewed Markdown notes in an Obsidian vault, plus a weekly digest of at most three worth acting on. Saved short videos rarely get watched again; this checks each one's claim and tells you whether it is worth your time. Licensed under the [MIT License](LICENSE).
 
 **Status:** a personal tool I run on demand on one Mac. Public Instagram videos and (opt-in) TikTok videos work end to end. Image and mixed carousels do not. The offline test suite covers the queue, the safety checks and the publisher; the live retrieval path is not exercised in CI.
 
