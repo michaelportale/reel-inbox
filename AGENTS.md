@@ -8,7 +8,7 @@ These apply to every agent, local or cloud. Keep this file under 40 lines; it is
 - Never commit agent state or rule files other than this one: `CLAUDE.md`, `.claude/`, `.codex/`, `.serena/`, `.impeccable/`, `.superpowers/`, `.agents/`.
 
 ## Privacy
-- Never commit personal information: real names, emails, phone numbers, account or league IDs, friends' names, transcripts, health data, or absolute home-folder paths. Use placeholders and synthetic fixtures.
+- Never commit personal information: real names, emails, phone numbers, account IDs, other people's names, transcripts, health data, or absolute home-folder paths. Use placeholders and synthetic fixtures.
 - Never commit secrets. Read them from the environment; keep `.env*` out of git.
 - Commit as a GitHub noreply address, never a personal email.
 - Commits are privacy-checked (secrets, personal denylist, docs paths). If a check fails, fix the content; never bypass it.
