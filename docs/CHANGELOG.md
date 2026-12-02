@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-01 — Public release preparation
+- Added MIT LICENSE and a "Responsible use" README section describing the actual fetch limits.
+- Made environment-specific wording in the triage prompt, setup guide and agent rules generic.
+
 ## 2026-11-11 — TikTok support and private-data exclusions
 - Added opt-in TikTok video preparation (canonical and guarded share-link resolution, numeric ID deduplication) reusing the Instagram pipeline.
 - Added media-kind metadata, a global request pacing clock, Retry-After handling and monitored per-source budgets.

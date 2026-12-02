@@ -24,7 +24,7 @@ The helper uses Apple's on-device Vision framework with accurate English recogni
 
 ## Vault and capture
 
-Confirm an existing Obsidian vault and iCloud mapping on both devices before configuring paths. Keep the inbox downloaded. Do not create a lookalike vault when sync is unavailable.
+Confirm your notes vault is synced and reachable on both devices (for example through a cloud-sync service) before configuring paths. Keep the inbox downloaded. Do not create a lookalike vault when sync is unavailable.
 
 An iOS share-sheet Shortcut should extract exactly one URL, add an ISO 8601 timestamp with timezone, and append a row to `inbox.md` with a newline:
 

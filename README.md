@@ -1,6 +1,6 @@
 # ReelInbox
 
-Turns the Instagram and TikTok videos I save into reviewed Markdown notes in an Obsidian vault, plus a weekly digest of at most three worth acting on.
+Turns the Instagram and TikTok videos you save into reviewed Markdown notes in an Obsidian vault, plus a weekly digest of at most three worth acting on. Saved short videos rarely get watched again; this checks each one's claim and tells you whether it is worth your time. Licensed under the [MIT License](LICENSE).
 
 **Status:** a personal tool I run on demand on one Mac. Public Instagram videos and (opt-in) TikTok videos work end to end. Image and mixed carousels do not. The offline test suite covers the queue, the safety checks and the publisher; the live retrieval path is not exercised in CI.
 
@@ -70,6 +70,14 @@ python -m venv .venv
 Configuration, models, downloaded media, transcripts and generated notes stay local and are ignored by Git.
 
 Transcription and OCR are local. Triage is not: whatever the reviewing agent reads (transcripts, OCR text, selected frames, and excerpts of related earlier notes, including Human notes) is sent to that agent's provider.
+
+## Responsible use
+
+- Personal, on-demand use only: it processes links you chose to save, and nothing runs unless you run it.
+- Public posts only. No login, no cookies, no attempt to get around access controls; private or removed posts stay blocked.
+- Fetches are sequential and rate-limited (about three seconds between requests), at most ten sources per run, with a ten-minute video cap, a 100 MiB media cap, a 250 MiB per-source disk budget and a fifteen-minute per-source deadline. Network, rate-limit or login errors stop the batch.
+- Downloaded media, transcripts and notes stay on your machine and are not redistributed.
+- You are responsible for complying with each platform's terms of service and with the rights of the content's creators.
 
 ## Tests
 
