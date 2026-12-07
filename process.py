@@ -693,7 +693,7 @@ def artifact_references(text: str, *, linked_repos: frozenset[str] = frozenset()
         owner, name = repo.split('/')
         if (owner.isdigit() or name in {'.', '..', ''}
                 or owner in {'docs', 'scripts', 'src', 'tests', 'assets', 'mnt', 'tmp', 'bin', 'usr', 'var', 'notes'}
-                or owner in {'g', 'mg', 'kg', 'ml', 'dl', 'mcg', 'µg', 'ug', 'mmol', 'grams', 'kcal', 'iu'}
+                or owner in {'g', 'mg', 'kg', 'ml', 'dl', 'mcg', 'ug', 'mmol', 'grams', 'kcal', 'iu'}
                 or repo in {'ci/cd', 'and/or', 'input/output', 'vitamin/mineral', 'include/exclude'}):
             continue
         # A slash in ordinary prose is weak evidence. Keep isolated identifiers,

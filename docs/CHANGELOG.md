@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-07 — Dead-code cleanup
+- Dropped the unreachable `µg` owner exclusion because MEMORY_REPO only matches ASCII owners.
+
 ## 2026-12-01 — Public release preparation
 - Added MIT LICENSE and a "Responsible use" README section describing the actual fetch limits.
 - Made environment-specific wording in the triage prompt, setup guide and agent rules generic.
