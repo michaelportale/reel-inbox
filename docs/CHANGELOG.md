@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-16 — Keep each note's first publish date
+- New notes get `first_published_at`, which never changes; republishing updates only `processed_at`. An older note without the field uses its previous `processed_at` the next time it is republished.
+
 ## 2026-12-16 — Kill criterion evaluated: keep the full flow
 - Result: 14 of 43 eligible notes were useful (32.6%), dating republished notes by first publication. Dated by `processed_at`, it is 8 of 33 (24.2%), because ten notes first published in October were republished in the 2026-12-15 run, which reset that field. Three saves were waiting in the queue.
 - Decision: note age counts from first publication, because reprocessing does not make a note new. This rule was chosen after both rates were computed. Thresholds are unchanged.
