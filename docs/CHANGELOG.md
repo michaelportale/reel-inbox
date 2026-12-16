@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-16 — Correction to the pre-registered kill criterion
+- The entry below said it was written before anything was published. That was false: at least 33 notes had been published by 2026-10-20, and 48 exist after the 2026-12-15 run. No rate had been computed.
+- Decisions are not recorded in note frontmatter: 47 of 48 notes are still `review: new`. Verdicts were given in agent-led review sessions on 2026-10-20 and 2026-10-21 that read the notes, and were written to `profile.md`. Counted from frontmatter alone the rate is near zero, which measures where decisions are written rather than whether the notes helped.
+- What counts is unchanged: a note is useful if its tool or advice was acted on, or deliberately kept as reference. Where to look widens to note frontmatter, or a `profile.md` decision traceable to the note.
+- Thresholds are unchanged. The 40-note evaluation point has passed: evaluate now with this correction, and do not restart the window.
+
 ## 2026-12-16 — Pre-registered kill criterion for the triage step
 - Written before any source has been triaged or published, so no results have been seen.
 - Evaluation point: 40 published notes or 8 weeks after the first publish, whichever comes first.
