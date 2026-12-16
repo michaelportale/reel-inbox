@@ -559,7 +559,7 @@ def parse_note(text: str) -> dict:
         raise InputError('Unreadable note frontmatter; preserve it for review.') from exc
     if not isinstance(metadata, dict):
         raise InputError('Note frontmatter must be a mapping.')
-    for field in ('saved_at', 'processed_at', 'acted_on'):
+    for field in ('saved_at', 'first_published_at', 'processed_at', 'acted_on'):
         if isinstance(metadata.get(field), (datetime, date)):
             metadata[field] = metadata[field].isoformat()
     required = {'source_id', 'source_url', 'saved_at', 'processed_at', 'status',
@@ -575,6 +575,8 @@ def parse_note(text: str) -> dict:
     validate_media_metadata(metadata)
     timestamp(metadata['saved_at'])
     timestamp(metadata['processed_at'])
+    if 'first_published_at' in metadata:
+        timestamp(metadata['first_published_at'])
     if metadata['acted_on'] is not None:
         try:
             date.fromisoformat(metadata['acted_on'])
@@ -1650,10 +1652,13 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, captur
         before = checked_existing(path, item.get('expected_sha256'))
         if before:
             metadata = copy.deepcopy(parse_note(before)['metadata'])
+            # Older notes lack this field; their current processed_at is the best record.
+            metadata.setdefault('first_published_at', metadata['processed_at'])
         else:
             metadata = {'source_id': sid, 'source_url': entry['source_urls'][0],
                         'source_urls': entry['source_urls'], 'saved_at': entry['saved_at'],
-                        'review': 'new', 'acted_on': None, 'reference_only': False, 'digest_weeks': []}
+                        'first_published_at': now.isoformat(), 'review': 'new', 'acted_on': None,
+                        'reference_only': False, 'digest_weeks': []}
         metadata.update(processed_at=now.isoformat(), status=entry['outcome'],
                         blocked_reason=entry.get('blocked_reason'), preparation_run_id=entry['preparation_run_id'])
         merge_media_metadata(metadata, entry)

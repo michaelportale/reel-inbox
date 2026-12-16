@@ -26,6 +26,7 @@ ReelInbox turns saved Instagram and TikTok videos into reviewed Markdown notes i
 - Fetching is sequential with global pacing and Retry-After respected. Network, rate-limit and login errors stop the batch and keep sources queued. Only three ambiguous source-specific failures on separate runs produce `blocked: retrieval-failed`; `--reopen SOURCE_ID` resets the allowance.
 - Per-source limits: ten-minute video, 100 MiB media, 250 MiB disk, 10 MiB JSON, 5 MiB subprocess output, fifteen-minute deadline. Limits stop the process group and leave the source deferred.
 - Human fields (`review`, `acted_on`, `reference_only`, next action, notes) are preserved. Note writes require expected hashes and matching preparation run markers; conflicts leave files intact. Publication is not a multi-file transaction.
+- Note age is measured from `first_published_at`, set once when a note is first published. Republishing updates only `processed_at`.
 - Digest: each new item may appear in at most two distinct weekly digests; same-week regeneration is idempotent.
 - Image and mixed carousels are unsupported (marked `not-video`); public metadata redirects to login, so the image/OCR pipeline is deferred. TikTok is enabled with `tiktok_enabled` in local config.
 - Transcription needs Apple Silicon/MLX and a local model directory; nothing is downloaded automatically. Local transcription does not make agent triage local.

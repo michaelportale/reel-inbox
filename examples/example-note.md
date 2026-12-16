@@ -4,6 +4,7 @@ source_url: https://www.instagram.com/reel/EXAMPLE/
 source_urls:
 - https://www.instagram.com/reel/EXAMPLE/
 saved_at: '2026-01-01T12:00:00+00:00'
+first_published_at: '2026-01-05T15:00:00+00:00'
 review: new
 acted_on: null
 reference_only: false
