@@ -1,5 +1,6 @@
 """Live-path contracts with local fixtures: no network or model downloads."""
 import contextlib
+from datetime import timedelta
 import io
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 import process as p
 from test_visual_text import fixture_visual_command, install_stub_vision
-from test_process import capture, NOW
+from test_process import capture, note_text, NOW
 
 
 class AdapterTests(unittest.TestCase):
@@ -183,6 +184,38 @@ class PublishingTests(unittest.TestCase):
         self.assertEqual(updated['metadata']['review'], 'keep')
         self.assertEqual(updated['metadata']['custom_field'], 'personal')
         self.assertEqual(p.human_sections(updated['body']), p.human_sections(p.parse_note(original)['body']))
+
+    def republish(self, now):
+        text = (self.notes/'instagram-A.md').read_text()
+        self.bundle['notes'][0]['expected_sha256'] = p.url_hash(text)
+        self.bundle['digest'] = []
+        digest = self.vault/'digest.md'
+        self.bundle['digest_expected_sha256'] = p.url_hash(digest.read_text()) if digest.exists() else None
+        p.publish_bundle(self.bundle, self.vault, self.state, now)
+        return p.read_note(self.notes/'instagram-A.md')['metadata']
+
+    def test_new_note_records_its_first_publish_date(self):
+        p.publish_bundle(self.bundle, self.vault, self.state, NOW)
+        note = p.read_note(self.notes/'instagram-A.md')['metadata']
+        self.assertEqual(note.get('first_published_at'), NOW.isoformat())
+
+    def test_republishing_keeps_the_first_publish_date(self):
+        p.publish_bundle(self.bundle, self.vault, self.state, NOW)
+        for days in (30, 60):
+            later = NOW + timedelta(days=days)
+            note = self.republish(later)
+            self.assertEqual(note.get('first_published_at'), NOW.isoformat())
+            self.assertEqual(note['processed_at'], later.isoformat())
+
+    def test_republishing_a_note_without_the_field_uses_its_previous_processed_date(self):
+        (self.notes/'instagram-A.md').write_text(note_text(processed_at='2026-10-01T12:00:00+00:00'))
+        note = self.republish(NOW)
+        self.assertEqual(note.get('first_published_at'), '2026-10-01T12:00:00+00:00')
+
+    def test_invalid_first_publish_date_is_rejected(self):
+        for value in (None, 'October', '2026-10-01T12:00:00'):
+            with self.subTest(value=value), self.assertRaises(p.InputError):
+                p.parse_note(note_text(first_published_at=value))
 
     def test_digest_rejects_more_than_three_and_ineligible_notes(self):
         self.bundle['digest'] *= 4

@@ -65,6 +65,7 @@ source_url: https://www.instagram.com/reel/EXAMPLE/
 source_urls:
   - https://www.instagram.com/reel/EXAMPLE/
 saved_at: '2026-10-15T09:00:00-04:00'
+first_published_at: '2026-10-15T14:00:00-04:00'
 processed_at: '2026-10-15T14:00:00-04:00'
 preparation_run_id: COPY_FROM_THE_PREPARATION_MANIFEST
 status: ready
@@ -77,6 +78,8 @@ digest_weeks: []
 ```
 
 This is a schema example, not an actual source or completed note. `status` is ready/partial/blocked. Block reasons are not-video, unresolved-url, removed, private, retrieval-failed. `review` is new/keep/skip/later.
+
+`first_published_at` is set when the note is first published and never changes; measure note age from it. `processed_at` changes on every republish.
 
 Body headings:
 
