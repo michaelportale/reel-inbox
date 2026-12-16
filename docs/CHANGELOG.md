@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-16 — Kill criterion evaluated: keep the full flow
+- Result: 14 of 43 eligible notes were useful (32.6%), dating republished notes by first publication. Dated by `processed_at`, it is 8 of 33 (24.2%), because ten notes first published in October were republished in the 2026-12-15 run, which reset that field. Three saves were waiting in the queue.
+- Decision: note age counts from first publication, because reprocessing does not make a note new. This rule was chosen after both rates were computed. Thresholds are unchanged.
+- Outcome: above 25%, so keep the full flow, including full triage for habit, hobby and business reels.
+- Check on 2027-01-15 whether any of the ten habit, hobby and business items chosen on 2026-12-15 were done.
+- Evidence came from `profile.md` decisions and the owner's answers in a review session; use was not checked against logs. "Try" and "reference" decisions first made in that session were not counted.
+
 ## 2026-12-16 — Correction to the pre-registered kill criterion
 - The entry below said it was written before anything was published. That was false: at least 33 notes had been published by 2026-10-20, and 48 exist after the 2026-12-15 run. No rate had been computed.
 - Decisions are not recorded in note frontmatter: 47 of 48 notes are still `review: new`. Verdicts were given in agent-led review sessions on 2026-10-20 and 2026-10-21 that read the notes, and were written to `profile.md`. Counted from frontmatter alone the rate is near zero, which measures where decisions are written rather than whether the notes helped.
