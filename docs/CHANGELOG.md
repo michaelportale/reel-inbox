@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-16 — Pre-registered kill criterion for the triage step
+- Written before any source has been triaged or published, so no results have been seen.
+- Evaluation point: 40 published notes or 8 weeks after the first publish, whichever comes first.
+- Metric: the useful-outcome rate. Numerator: notes with `acted_on` set or `reference_only: true`. Denominator: published `ready`/`partial` notes at least 14 days old. Blocked notes are excluded, and `keep` alone does not count as useful.
+- Below 10%: stop the triage step (capture only, or stop using the tool). 10–25%: shrink to capture, transcript and a one-line verdict. Above 25%: keep the full flow.
+- Report the number of saves still waiting in the queue next to the rate.
+- Changing a threshold takes a new dated entry with a reason; this entry is not edited.
+
 ## 2026-12-07 — Dead-code cleanup
 - Dropped the unreachable `µg` owner exclusion because MEMORY_REPO only matches ASCII owners.
 
