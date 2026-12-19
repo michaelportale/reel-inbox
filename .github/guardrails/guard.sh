@@ -7,8 +7,10 @@
 #   guard.sh msg <file>             check a commit message (local commit-msg hook)
 #
 # Checks
-#   1. Agent rule files and working notes (plans, specs, handoffs...) are never committed.
-#      Exception: one root AGENTS.md, at most AGENTS_MD_MAX_LINES (40) lines.
+#   1. Personal agent files, agent tool state and scrap notes are never committed.
+#      Shared agent files are allowed (CLAUDE.md, AGENTS.md, GEMINI.md, docs/plans/ and, at the repo root,
+#      .claude/, .cursor/rules/, .agents/skills/, .codex/config.toml, .serena/project.yml and Impeccable's
+#      shared config); the root AGENTS.md is capped at AGENTS_MD_MAX_LINES (40).
 #   2. Personal denylist terms never appear in added lines or commit messages (values are never printed).
 #      Terms come from $PERSONAL_DENYLIST (newline-separated) or ~/.config/git/personal-denylist.
 #      A term matches anywhere, case-insensitive; prefix it with "=" to match whole words only
@@ -103,11 +105,16 @@ case "$mode" in
   *) echo "usage: guard.sh staged | guard.sh range <base> <head> | guard.sh ci-range | guard.sh msg <file>" >&2; exit 2 ;;
 esac
 
-# 1) Agent files and working notes.
-agent_re='/AGENTS\.md$|(^|/)(CLAUDE\.md|CLAUDE\.local\.md|GEMINI\.md|\.cursorrules|\.windsurfrules|copilot-instructions\.md|NEXT_STEPS\.md|PRD\.md|STABILIZATION_CHECKPOINT\.md|HANDOFF[^/]*\.md|[^/]*handoff[^/]*\.md)$|(^|/)\.(claude|codex|cursor|serena|impeccable|superpowers|agents|taste-skill|playwright-cli|work)/|(^|/)docs/(superpowers|plans?|specs?|ideation|reviews?|handoffs?|notes|scratch|drafts)/'
-agent_hits=$(changed_files | grep -E "$agent_re" || true)
+# 1) Agent files and working notes. A path is blocked if it matches agent_re and not allow_re,
+#    or if it matches always_re (personal or machine state, which wins over allow_re).
+agent_re='(^|/)(\.cursorrules|\.windsurfrules|NEXT_STEPS\.md|STABILIZATION_CHECKPOINT\.md)$|(^|/)\.(claude|codex|cursor|serena|impeccable|superpowers|agents|taste-skill|playwright-cli)/|(^|/)docs/(superpowers|specs?|ideation|reviews?|handoffs?|notes|scratch|drafts)/'
+# Tool folders are judged by contents: config a teammate's tool reads is allowed at the repo root,
+# anything a tool generates per run (cache, sessions, screenshots) stays blocked.
+allow_re='^\.claude/|^\.cursor/rules/|^\.agents/skills/|^\.codex/config\.toml$|^\.serena/(project\.yml|\.gitignore)$|^\.impeccable/(config\.json$|design\.json$|surfaces/|live/config\.json$|critique/ignore\.md$)'
+always_re='(^|/)CLAUDE\.local\.md$|^\.claude/(settings\.local\.json$|launch\.json$|worktrees/)|./\.(claude|codex|cursor|serena|impeccable|superpowers|agents|taste-skill|playwright-cli)/|(^|/)\.work/'
+agent_hits=$({ changed_files | grep -E "$agent_re" | grep -vE "$allow_re"; changed_files | grep -E "$always_re"; } | sort -u)
 if [ -n "$agent_hits" ]; then
-  red "Blocked: agent rule files / working notes (keep them local, in .work/):"
+  red "Blocked: personal agent files, agent tool state or scrap notes (keep them local, in .work/):"
   printf '%s\n' "$agent_hits" | indent
   [ "$mode" = staged ] && echo "  Untrack without deleting: git rm --cached <path>" >&2
   fail=1
@@ -116,7 +123,7 @@ max=${AGENTS_MD_MAX_LINES:-40}
 if grep -qx 'AGENTS.md' <<<"$(changed_files)"; then
   n=$(agents_md | wc -l | tr -d ' ')
   if [ "$n" -gt "$max" ]; then
-    red "Blocked: AGENTS.md is $n lines (max $max). Rules only; plans and notes go in .work/."
+    red "Blocked: AGENTS.md is $n lines (max $max). Rules only; scrap goes in .work/, plans in docs/plans/."
     fail=1
   fi
 fi
