@@ -36,15 +36,23 @@ jobs:
           AFTER: ${{ github.sha }}
           DEFAULT: ${{ github.event.repository.default_branch }}
           REF_NAME: ${{ github.ref_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
         # A first push or force-push to the default branch checks all of it; see guard.sh ci-range.
         run: bash .github/guardrails/guard.sh ci-range >> "$GITHUB_OUTPUT"
 
       - name: Run guard
         if: steps.range.outputs.skip != 'true'
         env:
-          PERSONAL_DENYLIST: ${{ secrets.PERSONAL_DENYLIST }}
+          # A pull request from a fork gets no secrets, so it runs without the denylist (see guard.sh ci-range).
+          # Same-repository pull requests and pushes must have it.
+          PERSONAL_DENYLIST: ${{ steps.range.outputs.fork != 'true' && secrets.PERSONAL_DENYLIST || '' }}
+          REQUIRE_DENYLIST: ${{ steps.range.outputs.fork == 'true' && '0' || '1' }}
+          FORK: ${{ steps.range.outputs.fork }}
           # Extra allowed commit emails for this repository (newline-separated repository variable).
           ALLOWED_COMMIT_EMAILS: ${{ vars.ALLOWED_COMMIT_EMAILS }}
-          # Fork PRs get no secrets; require the denylist everywhere else.
-          REQUIRE_DENYLIST: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && '0' || '1' }}
-        run: bash .github/guardrails/guard.sh range "${{ steps.range.outputs.base }}" "${{ steps.range.outputs.head }}"
+        run: |
+          if [ "$FORK" = true ]; then
+            echo "::notice title=guardrails::Personal denylist skipped: this pull request comes from a fork, which gets no secrets. The other checks still run, and the denylist runs on the push after merge."
+          fi
+          bash .github/guardrails/guard.sh range "${{ steps.range.outputs.base }}" "${{ steps.range.outputs.head }}"

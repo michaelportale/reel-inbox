@@ -28,10 +28,16 @@ fail=0
 red() { printf '\033[31m%s\033[0m\n' "$*" >&2; }
 indent() { sed 's/^/  /' >&2; }
 
-# ci-range: work out the commit range for the CI workflow. Env: EVENT PR_BASE PR_HEAD BEFORE AFTER DEFAULT REF_NAME.
+# ci-range: work out the commit range for the CI workflow.
+# Env: EVENT PR_BASE PR_HEAD BEFORE AFTER DEFAULT REF_NAME, plus HEAD_REPO BASE_REPO (owner/name) for pull requests.
 # Prints base=<sha or empty> and head=<sha>, or skip=true. An empty base means "check all of head".
+# Also prints fork=true for a pull request from another repository (it gets no secrets, so no denylist), else fork=false.
 if [ "$mode" = ci-range ]; then
   zero=0000000000000000000000000000000000000000
+  fork=false
+  if [ "${EVENT:-}" = pull_request ] && [ "${HEAD_REPO:-}" != "${BASE_REPO:-}" ]; then fork=true; fi
+  echo "fork=$fork"
+  if [ "$fork" = true ]; then echo "Pull request from a fork: the personal denylist will be skipped." >&2; fi
   if [ "${EVENT:-}" = pull_request ]; then
     base=${PR_BASE:-}; head=${PR_HEAD:-}
     if [ -n "$base" ] && [ "$base" = "$head" ]; then echo "skip=true"; echo "No new commits to check." >&2; exit 0; fi
