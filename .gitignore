@@ -24,7 +24,6 @@ id_ed25519*
 *.pfx
 
 # Private workspace instructions, requirements, and implementation history
-/CLAUDE.md
 /PRD.md
 /docs/superpowers/
 /.superpowers/
@@ -113,3 +112,5 @@ docs/*
 !docs/ARCHITECTURE.md
 !docs/CHANGELOG.md
 !docs/setup.md
+!docs/plans/
+!docs/adr/
