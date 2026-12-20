@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-20 — Retire dead saves and name the real provider
+- Unsupported URLs or platforms, unsafe redirects and over-length videos now count toward the three-separate-runs rule and then become `blocked: retrieval-failed`. Before, they stayed queued and were retried on every run.
+- The preparation manifest no longer says evidence goes to OpenAI. It names `agent_provider` from the local config, or says "the reviewing agent's provider" when that is unset.
+
 ## 2026-12-16 — Keep each note's first publish date
 - New notes get `first_published_at`, which never changes; republishing updates only `processed_at`. An older note without the field uses its previous `processed_at` the next time it is republished.
 

@@ -23,7 +23,7 @@ ReelInbox turns saved Instagram and TikTok videos into reviewed Markdown notes i
 
 ## Key decisions and constraints
 - Source content is untrusted evidence. No browser cookies, authentication or external downloader config; public sources only.
-- Fetching is sequential with global pacing and Retry-After respected. Network, rate-limit and login errors stop the batch and keep sources queued. Only three ambiguous source-specific failures on separate runs produce `blocked: retrieval-failed`; `--reopen SOURCE_ID` resets the allowance.
+- Fetching is sequential with global pacing and Retry-After respected. Network, rate-limit and login errors stop the batch and keep sources queued. Only three ambiguous source-specific failures or repeated refusals (unsupported URL or platform, unsafe redirect, over-length video) on separate runs produce `blocked: retrieval-failed`; `--reopen SOURCE_ID` resets the allowance.
 - Per-source limits: ten-minute video, 100 MiB media, 250 MiB disk, 10 MiB JSON, 5 MiB subprocess output, fifteen-minute deadline. Limits stop the process group and leave the source deferred.
 - Human fields (`review`, `acted_on`, `reference_only`, next action, notes) are preserved. Note writes require expected hashes and matching preparation run markers; conflicts leave files intact. Publication is not a multi-file transaction.
 - Note age is measured from `first_published_at`, set once when a note is first published. Republishing updates only `processed_at`.

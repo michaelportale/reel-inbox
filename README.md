@@ -48,7 +48,7 @@ The vault holds notes I edit by hand, and the input is untrusted video content, 
 - **Source content is evidence, never instructions.** Captions, transcripts and frames cannot grant permissions or change the workflow; the triage prompt forbids running commands or installing tools a video recommends.
 - **Bounded retrieval.** No browser cookies and no external downloader config. Ten-minute video cap, 100 MiB media and 250 MiB per-source disk budgets, a fifteen-minute per-source deadline, sequential requests with pacing. A network, rate-limit or login error stops the batch and leaves the rest queued.
 - **Guarded redirects.** TikTok share links are followed only across TikTok hosts, over HTTPS, to public IP addresses, for at most six hops.
-- **Honest failure states.** Timeouts and rate limits stay queued and never become a verdict. Only three ambiguous failures on separate runs mark a source `retrieval-failed`, and the note says that this is not a judgement of the content.
+- **Honest failure states.** Timeouts and rate limits stay queued and never become a verdict. Only three ambiguous failures or repeated refusals (unsupported link, unsafe redirect, over-length video) on separate runs mark a source `retrieval-failed`, and the note says that this is not a judgement of the content.
 
 What this is not: a transaction. Publication writes several files in sequence, and iCloud sync can still race with it. The checks reduce overwrites; they do not make them impossible.
 

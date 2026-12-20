@@ -123,6 +123,22 @@ class RetryTests(unittest.TestCase):
             self.assertIsNone(e['outcome'], kind)
             self.assertFalse(e['processed'])
 
+    def test_deterministic_refusals_block_after_three_separate_runs(self):
+        for kind in ['unsupported-url', 'unsupported-platform', 'unsafe-redirect', 'duration-limit']:
+            e = entry(capture('A'))
+            for run, expected in [('one', 1), ('one', 1), ('two', 2)]:
+                e = p.apply_result(e, {'kind': kind}, run)
+                self.assertEqual(e['ambiguous_failures'], expected, kind)
+                self.assertIsNone(e['outcome'], kind)
+            e = p.apply_result(e, {'kind': kind}, 'three')
+            self.assertEqual(e['outcome'], 'blocked', kind)
+            self.assertEqual(e['blocked_reason'], 'retrieval-failed', kind)
+            self.assertIn(kind, e['evidence'])
+            self.assertFalse(e['processed'])
+            state = cache()
+            state['urls'][key(capture('A'))] = e
+            self.assertEqual(len(p.select_batch([capture('A')], state, NOW)), 0, kind)
+
     def test_success_clears_retry_count_and_reopen_resets_allowance(self):
         e = entry(capture('A'), ambiguous_failures=2, last_counted_run_id='old')
         result = p.apply_result(e, {'kind': 'ready', 'assets': {'transcript': 'A.json'}}, 'new')
