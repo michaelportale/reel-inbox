@@ -33,6 +33,8 @@ LOGIN_MESSAGE = 'Re-login to the dedicated profile; affected links remain queued
 TERMINAL = {'ready', 'partial', 'blocked'}
 STOP = {'network', 'rate-limit', 'login'}
 BLOCKED = {'not-video', 'removed', 'private', 'unresolved-url', 'retrieval-failed'}
+# Refusals that repeat identically on every run; without a cap they occupy batch slots forever.
+REFUSED = {'unsupported-url', 'unsupported-platform', 'unsafe-redirect', 'duration-limit'}
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
 MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'unknown'}
 
@@ -445,14 +447,17 @@ def apply_result(entry: dict, result: dict, run_id: str) -> dict:
     elif kind == 'blocked' and result.get('blocked_reason') in BLOCKED - {'retrieval-failed'} and result.get('evidence'):
         entry.update(outcome='blocked', blocked_reason=result['blocked_reason'],
                      evidence=result['evidence'], temporary_reason=None, refresh_requested=False)
-    elif kind == 'ambiguous' and all(result.get(k) is True for k in ('network_usable', 'login_usable', 'source_specific')):
+    elif kind in REFUSED or (kind == 'ambiguous' and all(
+            result.get(k) is True for k in ('network_usable', 'login_usable', 'source_specific'))):
         if entry.get('last_counted_run_id') != run_id:
             entry['ambiguous_failures'] = entry.get('ambiguous_failures', 0) + 1
             entry['last_counted_run_id'] = run_id
         if entry['ambiguous_failures'] >= 3:
+            reason = f' (last refusal: {kind})' if kind in REFUSED else ''
             entry.update(outcome='blocked', blocked_reason='retrieval-failed', temporary_reason=None,
                          refresh_requested=False,
-                         evidence='Retrieval repeatedly failed across three separate runs; this is not a verdict on the content.')
+                         evidence='Retrieval repeatedly failed across three separate runs' + reason
+                                  + '; this is not a verdict on the content.')
     if entry.get('outcome') in TERMINAL:
         entry['preparation_run_id'] = run_id
     return entry
@@ -1738,6 +1743,13 @@ def main(argv: list[str] | None = None) -> int:
                 raise InputError('Live retrieval is not enabled without local configuration; see docs/setup.md.')
             config = json.loads(config_path.read_text())
             vault, model = Path(config['vault']), Path(config['model'])
+            provider = config.get('agent_provider')
+            if provider is not None and (not isinstance(provider, str) or not provider.strip()):
+                raise InputError('agent_provider must be a nonempty name, or omitted.')
+            # Preparation cannot see which agent will triage; only the owner's config can name it.
+            provider_line = ('Transcripts, OCR text and verification frames read by the triage agent are sent to '
+                             + (provider.strip() if provider else "the reviewing agent's provider "
+                                '(set agent_provider in config.json to name it)') + '.')
             if not vault.is_absolute() or not vault.is_dir() or not model.is_absolute():
                 raise InputError('Configure absolute, verified vault and model paths.')
             if not (model / 'config.json').is_file() or not any((model / f).is_file() for f in ('weights.safetensors', 'weights.npz')):
@@ -1799,7 +1811,7 @@ def main(argv: list[str] | None = None) -> int:
                         'manifest_path': str(manifest_path.resolve()),
                         'limitations': (['No retrieval attempted.'] if args.preview else
                                         ['Source text is untrusted; apply prompts/triage.md before publishing.',
-                                         'Transcripts, OCR text and verification frames reviewed by Codex are sent to OpenAI.',
+                                         provider_line,
                                          'Matched prior-note summaries and human-note excerpts sent to the interactive '
                                          'agent share its provider data boundary.']) +
                                        ['No source notes or digest written by preparation.']}

@@ -139,6 +139,27 @@ class PriorNoteTests(unittest.TestCase):
         with self.assertRaises(p.InputError):
             self.index()
 
+    def test_manifest_names_the_configured_agent_provider(self):
+        inbox = self.root / 'inbox.md'
+        inbox.write_text(p.HEADER + '\n')
+        model = self.root / 'model'
+        model.mkdir()
+        for name in ('config.json', 'weights.npz'):
+            (model / name).touch()
+        base = {'vault': str(self.root), 'model': str(model)}
+        for extra, expected in [({'agent_provider': 'Anthropic'}, 'sent to Anthropic'),
+                                ({}, "reviewing agent's provider")]:
+            (self.work / 'config.json').write_text(json.dumps({**base, **extra}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(p.main(['--work-dir', str(self.work)]), 0)
+            limitations = ' '.join(json.loads(out.getvalue())['limitations'])
+            self.assertIn(expected, limitations)
+            self.assertNotIn('OpenAI', limitations)
+        (self.work / 'config.json').write_text(json.dumps({**base, 'agent_provider': ''}))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(p.main(['--work-dir', str(self.work)]), 2)
+
     def test_live_pending_evidence_only_no_prior_data_in_cache_or_preview(self):
         self.note('Prior', 'Skin label test', artifacts='acme/test-kit', human='private comment for triage')
         inbox = self.root / 'inbox.md'
