@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "allow": [
+      "Bash(.venv/bin/python -m unittest *)",
+      "Bash(git status *)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git add -A)",
+      "Bash(git add -u)",
+      "Bash(git add .)",
+      "Bash(git add -- *)",
+      "Bash(git commit *)",
+      "Bash(git switch -c *)",
+      "Bash(git push)",
+      "Bash(git push -u origin *)",
+      "Bash(git push origin *)",
+      "Bash(gh pr create *)",
+      "Bash(gh pr view *)",
+      "Bash(gh pr checks *)",
+      "Bash(gh pr merge * --squash *)"
+    ],
+    "deny": [
+      "Read(**/.env*)",
+      "Read(**/*.p8)",
+      "Read(**/*.pem)",
+      "Read(./.work/config.json)",
+      "Read(./.work/models/**)",
+      "Read(./.venv/**)",
+      "Bash(git add -f*)",
+      "Bash(git add --force*)",
+      "Bash(git add * -f*)",
+      "Bash(git add * --force*)",
+      "Bash(git add --f*)",
+      "Bash(git add * --f*)",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git push * --force*)",
+      "Bash(git push * -f*)",
+      "Bash(git push * +*)",
+      "Bash(gh workflow run *)",
+      "Bash(gh secret *)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/stop-checks.sh",
+            "timeout": 60,
+            "statusMessage": "Running the unit tests on changed code"
+          }
+        ]
+      }
+    ]
+  }
+}
