@@ -83,11 +83,11 @@ This is a schema example, not an actual source or completed note. `status` is re
 
 Body headings:
 
-- `## Claim` — creator claim and extraction gaps.
-- `## Verdict and why` — relevance, comparison, evidence and uncertainty in plain prose. For blocked sources, explain the source-level outcome without judging the content.
-- `## Artifacts and evidence` — traceable source artifacts and verification references.
-- `## Next action` — proposed action for a new note; preserve the user's version thereafter.
-- `## Human notes` — preserve verbatim.
+- `## Claim`: creator claim and extraction gaps.
+- `## Verdict and why`: relevance, comparison, evidence and uncertainty in plain prose. For blocked sources, explain the source-level outcome without judging the content.
+- `## Artifacts and evidence`: traceable source artifacts and verification references.
+- `## Next action`: proposed action for a new note; preserve the user's version thereafter.
+- `## Human notes`: preserve verbatim.
 
 Before overwriting, show a concise proposed-change summary. Re-read immediately before writing and compare with the version used during preparation. Use the script's `safe_write_note` helper, or apply the same checks: preserve `review`, `acted_on`, `reference_only`, next action, human notes, digest history, original aliases and unknown custom fields. If any intervening change or ambiguity is observed, leave the note intact and report it. This reduces conflicts but is not an iCloud transaction guarantee.
 

@@ -1,31 +1,36 @@
 # Changelog
 
+## 2026-12-22 - Codex follows the Claude rules
+- Why: Codex had none of this repository's own deny rules or end-of-turn checks.
+- Codex now follows the same rules as Claude: `.codex/config.toml` runs `.claude/hooks/codex-guard.py`, which applies the deny list in `.claude/settings.json`, and the same Stop checks.
+- Replaced em dashes in prose, comments and headings.
+
 ## 2026-12-21 - Shared Claude settings and Stop hook
 - Why: without a `CLAUDE.md`, Claude Code never loaded `AGENTS.md`, and nothing stopped a turn from ending with failing tests.
 - Added `CLAUDE.md`, `.claude/settings.json` and a Stop hook that runs the unit suite on changed code.
 - `.gitignore` now covers the remaining personal agent files and local databases.
 
-## 2026-12-20 — Retire dead saves and name the real provider
+## 2026-12-20 - Retire dead saves and name the real provider
 - Unsupported URLs or platforms, unsafe redirects and over-length videos now count toward the three-separate-runs rule and then become `blocked: retrieval-failed`. Before, they stayed queued and were retried on every run.
 - The preparation manifest no longer says evidence goes to OpenAI. It names `agent_provider` from the local config, or says "the reviewing agent's provider" when that is unset.
 
-## 2026-12-16 — Keep each note's first publish date
+## 2026-12-16 - Keep each note's first publish date
 - New notes get `first_published_at`, which never changes; republishing updates only `processed_at`. An older note without the field uses its previous `processed_at` the next time it is republished.
 
-## 2026-12-16 — Kill criterion evaluated: keep the full flow
+## 2026-12-16 - Kill criterion evaluated: keep the full flow
 - Result: 14 of 43 eligible notes were useful (32.6%), dating republished notes by first publication. Dated by `processed_at`, it is 8 of 33 (24.2%), because ten notes first published in October were republished in the 2026-12-15 run, which reset that field. Three saves were waiting in the queue.
 - Decision: note age counts from first publication, because reprocessing does not make a note new. This rule was chosen after both rates were computed. Thresholds are unchanged.
 - Outcome: above 25%, so keep the full flow, including full triage for habit, hobby and business reels.
 - Check on 2027-01-15 whether any of the ten habit, hobby and business items chosen on 2026-12-15 were done.
 - Evidence came from `profile.md` decisions and the owner's answers in a review session; use was not checked against logs. "Try" and "reference" decisions first made in that session were not counted.
 
-## 2026-12-16 — Correction to the pre-registered kill criterion
+## 2026-12-16 - Correction to the pre-registered kill criterion
 - The entry below said it was written before anything was published. That was false: at least 33 notes had been published by 2026-10-20, and 48 exist after the 2026-12-15 run. No rate had been computed.
 - Decisions are not recorded in note frontmatter: 47 of 48 notes are still `review: new`. Verdicts were given in agent-led review sessions on 2026-10-20 and 2026-10-21 that read the notes, and were written to `profile.md`. Counted from frontmatter alone the rate is near zero, which measures where decisions are written rather than whether the notes helped.
 - What counts is unchanged: a note is useful if its tool or advice was acted on, or deliberately kept as reference. Where to look widens to note frontmatter, or a `profile.md` decision traceable to the note.
 - Thresholds are unchanged. The 40-note evaluation point has passed: evaluate now with this correction, and do not restart the window.
 
-## 2026-12-16 — Pre-registered kill criterion for the triage step
+## 2026-12-16 - Pre-registered kill criterion for the triage step
 - Written before any source has been triaged or published, so no results have been seen.
 - Evaluation point: 40 published notes or 8 weeks after the first publish, whichever comes first.
 - Metric: the useful-outcome rate. Numerator: notes with `acted_on` set or `reference_only: true`. Denominator: published `ready`/`partial` notes at least 14 days old. Blocked notes are excluded, and `keep` alone does not count as useful.
@@ -33,24 +38,24 @@
 - Report the number of saves still waiting in the queue next to the rate.
 - Changing a threshold takes a new dated entry with a reason; this entry is not edited.
 
-## 2026-12-07 — Dead-code cleanup
+## 2026-12-07 - Dead-code cleanup
 - Dropped the unreachable `µg` owner exclusion because MEMORY_REPO only matches ASCII owners.
 
-## 2026-12-01 — Public release preparation
+## 2026-12-01 - Public release preparation
 - Added MIT LICENSE and a "Responsible use" README section describing the actual fetch limits.
 - Made environment-specific wording in the triage prompt, setup guide and agent rules generic.
 
-## 2026-11-11 — TikTok support and private-data exclusions
+## 2026-11-11 - TikTok support and private-data exclusions
 - Added opt-in TikTok video preparation (canonical and guarded share-link resolution, numeric ID deduplication) reusing the Instagram pipeline.
 - Added media-kind metadata, a global request pacing clock, Retry-After handling and monitored per-source budgets.
 - Strengthened .gitignore exclusions for captures, transcripts, media, models and credentials.
 - Image/mixed carousel support stays deferred: public metadata reached an Instagram login redirect, so the OCR pipeline is not enabled.
 
-## 2026-10-19 — Media expansion decision
+## 2026-10-19 - Media expansion decision
 - Authorized implementing the audited media expansion plan (TikTok videos, carousel feasibility) with live feasibility gates and existing protections kept.
 - Outcome: TikTok enabled locally after real saved-video preparations; local test suite passed; no authentication or automatic retry enabled.
 
-## 2026-10-16 — Initial implementation
+## 2026-10-16 - Initial implementation
 - Added the on-demand pipeline: Shortcut-written inbox, `process.py` preparation, `prompts/triage.md`, guarded note and three-item digest publication.
 - Queue fairness: at most ten sources per run, never-attempted first, three separate-run ambiguous failures to block.
 - Added synthetic tests and setup documentation; Python 3.12 virtualenv with yt-dlp, mlx-whisper and PyYAML.

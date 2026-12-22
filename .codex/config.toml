@@ -1,0 +1,18 @@
+# Codex loads this once you trust the folder and approve its hooks. The deny rules live in
+# .claude/settings.json; codex-guard.py applies the same list here.
+[[hooks.PreToolUse]]
+matcher = "^(Bash|apply_patch)$"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = '/usr/bin/python3 -IBS "$(git rev-parse --show-toplevel)/.claude/hooks/codex-guard.py"'
+timeout = 10
+statusMessage = "Checking the repository's deny rules"
+
+[[hooks.Stop]]
+
+[[hooks.Stop.hooks]]
+type = "command"
+command = 'root=$(git rev-parse --show-toplevel) && CLAUDE_PROJECT_DIR="$root" "$root/.claude/hooks/stop-checks.sh"'
+timeout = 60
+statusMessage = "Running the unit tests on changed code"
