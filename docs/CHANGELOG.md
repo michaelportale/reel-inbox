@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-21 - Shared Claude settings and Stop hook
+- Why: without a `CLAUDE.md`, Claude Code never loaded `AGENTS.md`, and nothing stopped a turn from ending with failing tests.
+- Added `CLAUDE.md`, `.claude/settings.json` and a Stop hook that runs the unit suite on changed code.
+- `.gitignore` now covers the remaining personal agent files and local databases.
+
 ## 2026-12-20 — Retire dead saves and name the real provider
 - Unsupported URLs or platforms, unsafe redirects and over-length videos now count toward the three-separate-runs rule and then become `blocked: retrieval-failed`. Before, they stayed queued and were retried on every run.
 - The preparation manifest no longer says evidence goes to OpenAI. It names `agent_provider` from the local config, or says "the reviewing agent's provider" when that is unset.

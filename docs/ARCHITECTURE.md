@@ -33,3 +33,8 @@ ReelInbox turns saved Instagram and TikTok videos into reviewed Markdown notes i
 
 ## Build, test, run
 See `docs/setup.md` for runtime, vault and config. Tests: `.venv/bin/python -m unittest discover -s tests -v`. Local state (config, models, media, manifests, cache) lives in git-ignored `.work/`.
+
+## Agent tooling
+- `CLAUDE.md` imports `AGENTS.md`, so Claude Code and other agents read the same rules.
+- `.claude/settings.json` (shared) allows the test and normal git commands and denies force-pushes, force-adds, and reads of env files and the private config. Personal overrides go in the git-ignored `.claude/settings.local.json`.
+- `Stop` runs `.claude/hooks/stop-checks.sh`: the full unit suite when the branch changes anything the tests read, and a type check when the Swift OCR helper changes. A failure goes back to Claude.
