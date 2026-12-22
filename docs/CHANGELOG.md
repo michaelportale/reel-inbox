@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-22 - Stop hook warnings
+- Why: a live test showed two silent gaps. After blocking once, the Stop hook skipped its checks on the next stop, and a missing tool or environment skipped them with no visible message.
+- The next stop now runs the checks again. It never blocks twice in a row, so it cannot loop, but the user sees a warning if a check still fails or was skipped.
+
 ## 2026-12-22 - Codex follows the Claude rules
 - Why: Codex had none of this repository's own deny rules or end-of-turn checks.
 - Codex now follows the same rules as Claude: `.codex/config.toml` runs `.claude/hooks/codex-guard.py`, which applies the deny list in `.claude/settings.json`, and the same Stop checks.
