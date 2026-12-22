@@ -37,4 +37,4 @@ See `docs/setup.md` for runtime, vault and config. Tests: `.venv/bin/python -m u
 ## Agent tooling
 - `CLAUDE.md` imports `AGENTS.md`, so Claude Code and other agents read the same rules.
 - `.claude/settings.json` (shared) allows the test and normal git commands and denies force-pushes, force-adds, and reads of env files and the private config. Personal overrides go in the git-ignored `.claude/settings.local.json`.
-- `Stop` runs `.claude/hooks/stop-checks.sh`: the full unit suite when the branch changes anything the tests read, and a type check when the Swift OCR helper changes. A failure goes back to Claude.
+- `Stop` runs `.claude/hooks/stop-checks.sh`: the full unit suite when the branch changes anything the tests read, and a type check when the Swift OCR helper changes. A failure goes back to Claude once. If it still fails on the next stop, or a check was skipped, the user sees a warning.
