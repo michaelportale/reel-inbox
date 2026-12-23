@@ -37,7 +37,7 @@ BLOCKED = {'not-video', 'removed', 'private', 'unresolved-url', 'retrieval-faile
 # Refusals that repeat identically on every run; without a cap they occupy batch slots forever.
 REFUSED = {'unsupported-url', 'unsupported-platform', 'unsafe-redirect', 'duration-limit',
            'post-unavailable', 'carousel-not-readable'}
-# Image posts that did not finish; these take turns, so a refused few cannot hold every batch slot.
+# Why an image post is still waiting; the owner can usually help by adding screenshots.
 SLIDE_WAITING = {'carousel-fetch-unavailable', 'post-unavailable', 'carousel-not-readable',
                  'slides-not-synced', 'screenshots-over-limit'}
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
@@ -675,9 +675,11 @@ def run_batch(selected: list[dict], fetch: Callable, cache: dict, run_id: str,
             result = resolution
         seen.add(sid)
         entry = apply_result(entry, result, run_id)
-        # Only a save that is still waiting on slides gives up its place; a stale time must not outlive that.
-        entry.pop('last_attempt_at', None)
-        if result['kind'] in SLIDE_WAITING:
+        # Unfinished slide saves take turns, so ten failing ones cannot hold every batch slot. A rate limit
+        # or lost network says nothing about the save, so it keeps the place it had.
+        if entry.get('outcome') in TERMINAL:
+            entry.pop('last_attempt_at', None)
+        elif result.get('slide_attempt') and result['kind'] not in {'rate-limit', 'network'}:
             entry['last_attempt_at'] = (now or datetime.now(timezone.utc)).isoformat()
         save_entry(cache, entry)
         if result['kind'] == 'rate-limit' and result.get('retry_after'):
@@ -2029,8 +2031,13 @@ class MediaAdapter:
         receipt = self.instagram.work / 'assets' / capture['source_id'] / 'prepared.json'
         if os.path.lexists(receipt) and not capture.get('refresh_requested'):
             return self._attempt(self.instagram.prepare, capture)
+
+        def slide_result(result):
+            # The kind alone does not say which path failed, and only slide saves take turns in the queue.
+            return result if result['kind'] in {'ready', 'partial'} else {**result, 'slide_attempt': True}
+
         if (supplied := self.slides.from_folder(capture)) is not None:
-            return supplied
+            return slide_result(supplied)
 
         def not_video(result):
             return result['kind'] == 'blocked' and result.get('blocked_reason') == 'not-video'
@@ -2041,12 +2048,19 @@ class MediaAdapter:
             video = self._attempt(self.instagram.prepare, capture)
             if not not_video(video):
                 return video
+            # The video clock started before its command ran, which may have used up the whole gap.
+            self.last_request = time.monotonic()
         result = slides = self._attempt(self.slides.fetch, capture)
         refused = slides['kind'] == 'carousel-fetch-unavailable'
-        if post_link and (refused or slides['kind'] == 'video'):
+        # A broken or slow fetcher says nothing about the post, which may still be a working video.
+        fetcher_failed = slides['kind'] in {'local-fetch-setup-error', 'timeout'}
+        if post_link and (refused or fetcher_failed or slides['kind'] == 'video'):
             result = self._attempt(self.instagram.prepare, capture)
+            if fetcher_failed:
+                if result['kind'] not in {'ready', 'partial', 'rate-limit', 'network'}:
+                    result = slides
             # After a refusal, an unclear answer from the video path says nothing new about the post.
-            if not_video(result) or (refused and result['kind'] in {'login', 'ambiguous'}):
+            elif not_video(result) or (refused and result['kind'] in {'login', 'ambiguous'}):
                 result = unavailable
         elif slides['kind'] == 'video':
             result = unavailable
@@ -2055,7 +2069,7 @@ class MediaAdapter:
                          and not slides['kind'].startswith('local-'))
         if result == unavailable or (slides_failed and result['kind'] not in {'ready', 'partial'}):
             self.slides.offer_folder(capture)
-        return result
+        return slide_result(result)
 
 
 def checked_existing(path: Path, expected: str | None) -> str | None:

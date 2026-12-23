@@ -902,7 +902,8 @@ class SlideRoutingTests(unittest.TestCase):
         resolution = self.adapter.resolve(capture)
         result = self.adapter.prepare({**capture, 'retrieval_url': p.clean_url(capture['original_url']),
                                        **resolution, **extra})
-        return result, self.calls
+        # The marker is for the queue, whose tests go through run_batch.
+        return {key: value for key, value in result.items() if key != 'slide_attempt'}, self.calls
 
     def run_batch(self, captures, cache):
         self.new_adapter()
@@ -1039,6 +1040,85 @@ class SlideRoutingTests(unittest.TestCase):
         adapter.resolve(self.capture('p/B/'))
         self.assertEqual(adapter.slides.deadline, adapter.instagram.deadline)
         self.assertGreater(adapter.slides.deadline, time.monotonic())
+
+    def test_slides_wait_three_seconds_after_a_slow_video_attempt(self):
+        clock, started = [1000.0], []
+
+        def command(cmd, **kwargs):
+            done = self.command(cmd, **kwargs)
+            if self.calls[-1][0] not in [kind for kind, _, _ in started]:
+                begun = clock[0]
+                if '--dump-single-json' in cmd:
+                    clock[0] += 5
+                started.append((self.calls[-1][0], begun, clock[0]))
+            return done
+
+        self.slides['A'], self.videos['A'] = REFUSAL, NOT_VIDEO
+        self.videos['R'] = LOGIN
+        self.sleep.side_effect = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+        with patch('process.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('process.bounded_run', side_effect=command):
+            self.prepare('reel/A/')
+            (_, _, video_end), (_, slides_begin, _) = started
+            self.assertEqual(slides_begin - video_end, 3)
+            # Between two reels the gap still counts from the start of the first request.
+            started.clear()
+            self.prepare('reel/R/')
+            self.sleep.reset_mock()
+            self.adapter.prepare({'source_id': 'instagram-R', 'retrieval_url': 'https://www.instagram.com/reel/R/'})
+            self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [0])
+
+    def test_broken_or_slow_fetch_of_a_post_link_tries_video_once(self):
+        for outcome, kind, offered in (('unknown', 'local-fetch-setup-error', False), ('timeout', 'timeout', True)):
+            for index, (answer, expected) in enumerate((
+                    ('ready', 'ready'), ('HTTP Error 429', 'rate-limit'), ('network is unreachable', 'network'),
+                    (NOT_VIDEO, kind), (LOGIN, kind), ('ERROR: something else', kind))):
+                with self.subTest(kind=kind, answer=answer):
+                    code = f'{outcome}{index}'
+                    self.slides[code], self.videos[code] = {'outcome': outcome}, answer
+                    result, calls = self.prepare(f'p/{code}/')
+                    self.assertEqual((result['kind'], calls), (expected, [('slides', code), ('video', code)]))
+                    self.assertEqual(self.folder(code) is not None, offered and expected != 'ready')
+
+    def test_failing_slide_saves_do_not_starve_a_waiting_reel(self):
+        captures = [self.capture(f'p/C{n}/', f'2026-11-{n + 1:02d}T00:00:00Z') for n in range(10)]
+        captures.append(self.capture('reel/R/', '2026-11-20T00:00:00Z'))
+        self.videos.update({f'C{n}': NOT_VIDEO for n in range(10)}, R='ERROR: something else')
+        cache = p.new_cache()
+        for run, outcome in enumerate(('unknown', 'unknown', 'unknown', 'timeout', 'timeout', 'identity-conflict')):
+            self.slides.update({f'C{n}': {'outcome': outcome} for n in range(10)})
+            tried = [entry['source_id'] for entry in self.run_batch(captures, cache)['attempts']]
+            with self.subTest(run=run):
+                # The first run is all new saves, oldest first; after that the reel is never passed over.
+                self.assertEqual('instagram-R' in tried, run > 0)
+        entries = p.entries_by_source(cache)
+        self.assertNotIn('last_attempt_at', entries['instagram-R'])
+        self.assertFalse(any('slide_attempt' in entry for entry in entries.values()))
+
+    def test_failing_screenshots_give_up_their_turn(self):
+        self.screenshot('A')
+        (self.work / 'bin' / 'vision-ocr').unlink()
+        entry, = self.run_batch([self.capture('reel/A/')], p.new_cache())['attempts']
+        self.assertEqual((entry['temporary_reason'], entry['last_attempt_at']),
+                         ('local-ocr-setup-error', self.now.isoformat()))
+
+    def test_rate_limit_keeps_a_carousels_place(self):
+        captures = [self.capture('p/A/', '2026-11-01T00:00:00Z'), self.capture('reel/R/', '2026-11-02T00:00:00Z')]
+        self.videos.update(A=NOT_VIDEO, R='ERROR: something else')
+        for answer in ('rate-limit', 'network'):
+            with self.subTest(answer):
+                cache = p.new_cache()
+                self.slides['A'] = REFUSAL
+                self.run_batch(captures, cache)
+                stamp = self.now.isoformat()
+                self.slides['A'] = {'outcome': answer}
+                self.assertEqual(self.run_batch(captures, cache)['attempts'][-1]['temporary_reason'], answer)
+                self.assertEqual(p.entries_by_source(cache)['instagram-A']['last_attempt_at'], stamp)
+                self.assertEqual([c['source_id'] for c in p.select_batch(captures, cache, self.now)],
+                                 ['instagram-R', 'instagram-A'])
+                fresh = p.new_cache()
+                self.run_batch(captures[:1], fresh)
+                self.assertNotIn('last_attempt_at', p.entries_by_source(fresh)['instagram-A'])
 
     def test_refusal_lets_reels_continue_but_rate_limit_stops(self):
         captures = [self.capture('p/A/'), self.capture('reel/R/', '2026-12-02T00:00:00Z')]
