@@ -16,6 +16,7 @@ import math
 from pathlib import Path
 import re
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -41,6 +42,9 @@ SLIDE_LIMIT = 20
 SLIDE_PAGE_BYTES = 5 * 1024**2
 SLIDE_BYTES = 20 * 1024**2
 SLIDE_POST_BYTES = 100 * 1024**2
+SOURCE_BYTES = 250 * 1024**2
+# macOS marks a file whose content is still only in iCloud; reading it would wait on a download.
+SF_DATALESS = 0x40000000
 # What the fetch worker may report besides a fetched or video post.
 SLIDE_FAILURES = {'rate-limit', 'network', 'timeout', 'post-unavailable', 'carousel-fetch-unavailable',
                   'carousel-not-readable', 'identity-conflict'}
@@ -82,7 +86,7 @@ def check_source_budget(directory: Path | None, *, media_limit: int | None = Non
     # Counting retained merge intermediates as media is intentionally conservative.
     if media_limit is not None and media > media_limit:
         raise BudgetExceeded('media-byte-limit')
-    if total + pending_json_bytes > 250 * 1024**2:
+    if total + pending_json_bytes > SOURCE_BYTES:
         raise BudgetExceeded('source-disk-limit')
     if json_bytes + pending_json_bytes > 10 * 1024**2:
         raise BudgetExceeded('derived-json-limit')
@@ -1686,8 +1690,77 @@ def fetched_frames(data: dict, directory: Path) -> tuple[list[dict], list[int], 
     return frames, videos, expected
 
 
+def natural_order(path: Path) -> tuple[list, str]:
+    """Order names as a person counts them; the exact name settles ties."""
+    parts = re.split(r'(\d+)', path.name)
+    return [int(part) if index % 2 else part.casefold() for index, part in enumerate(parts)], path.name
+
+
+def read_slides_folder(folder: Path) -> dict:
+    """List the screenshots in a user's folder, opening only files that are fully on this Mac."""
+    images, ignored, unsynced = [], 0, False
+    for path in folder.iterdir():
+        # iCloud stands a hidden placeholder in for a file it has not downloaded.
+        if path.name.endswith('.icloud'):
+            unsynced = True
+            continue
+        if path.name.startswith('.'):
+            continue
+        try:
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                ignored += 1
+            elif not info.st_size or getattr(info, 'st_flags', 0) & SF_DATALESS:
+                unsynced = True
+            else:
+                with path.open('rb') as stream:
+                    if image_extension(stream.read(12)):
+                        images.append(path)
+                    else:
+                        ignored += 1
+        except OSError:
+            unsynced = True
+    return {'images': sorted(images, key=natural_order), 'ignored': ignored, 'unsynced': unsynced}
+
+
+def slides_folder(root: Path, sid: str) -> Path | None:
+    """Find a post's folder by its ID alone, so a changed date in the name still matches."""
+    suffix = ' ' + sid.removeprefix('instagram-')
+    try:
+        if root.is_symlink():
+            return None
+        matches = sorted(path for path in root.iterdir()
+                         if path.name.endswith(suffix) and not path.is_symlink() and path.is_dir())
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if len(matches) > 1:
+        return next((path for path in matches if read_slides_folder(path)['images']), matches[0])
+    return matches[0] if matches else None
+
+
+def read_screenshot(path: Path, listed: os.stat_result) -> tuple[bytes, str] | None:
+    """Return a listed image's bytes and type, or None if it has changed since it was listed."""
+    try:
+        info = path.lstat()
+        if getattr(info, 'st_flags', 0) & SF_DATALESS:
+            return None
+        # Neither a link swapped in since the listing nor a pipe may be followed or waited on.
+        with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            data = stream.read(SLIDE_BYTES + 1)
+            after = os.fstat(stream.fileno())
+    except OSError:
+        return None
+    extension = image_extension(data)
+    if (extension is None or len(data) != listed.st_size
+            or (after.st_size, after.st_mtime_ns) != (listed.st_size, listed.st_mtime_ns)):
+        return None
+    return data, extension
+
+
 class InstagramSlideAdapter:
-    """Image posts: a login-free worker downloads the slides, then local OCR reads them."""
+    """Image posts: slides come from a login-free worker or the user's screenshots, then local OCR reads them."""
     def __init__(self, work: Path, run_id: str, slides_root: Path | None):
         self.work, self.run_id, self.slides_root = work.resolve(), run_id, slides_root
         self.last_request = 0.0
@@ -1699,23 +1772,36 @@ class InstagramSlideAdapter:
         usable = helper.resolve() == helper and helper.is_file() and os.access(helper, os.X_OK)
         return helper if usable else None
 
-    def fetch(self, capture: dict) -> dict:
+    def _unusable(self, sid: str) -> str | None:
+        """Start this save's clock and refuse a source that nothing may be written for."""
         if self.deadline is None:
             self.deadline = time.monotonic() + 900
-        sid = capture['source_id']
         if not re.fullmatch(r'instagram-[A-Za-z0-9_-]+', sid):
-            return {'kind': 'identity-conflict'}
+            return 'identity-conflict'
         receipt = self.work / 'assets' / sid / 'prepared.json'
-        if receipt.resolve() != receipt:
-            return {'kind': 'local-assets-unavailable'}
+        return 'local-assets-unavailable' if receipt.resolve() != receipt else None
+
+    def _run_directory(self, sid: str) -> Path:
+        # The video path may already have made <run_id>, and a retry must not see a failed attempt's files.
+        return self.work / 'assets' / sid / f'{self.run_id}-slides'
+
+    @staticmethod
+    def _local_failure(exc: Exception, over_limit: str) -> dict:
+        if isinstance(exc, BudgetExceeded):
+            return {'kind': 'timeout' if exc.kind == 'source-time-limit' else over_limit}
+        return {'kind': 'timeout' if isinstance(exc, subprocess.TimeoutExpired) else 'local-preparation-error'}
+
+    def fetch(self, capture: dict) -> dict:
+        sid = capture['source_id']
+        if kind := self._unusable(sid):
+            return {'kind': kind}
         # Two refused posts in one run mean Instagram is refusing us, so stop asking.
         if len(self.refused) >= 2:
             return {'kind': 'carousel-fetch-unavailable'}
         if self._helper() is None:
             return {'kind': 'local-ocr-setup-error'}
         code = sid.removeprefix('instagram-')
-        # The video path may already have made <run_id>, and a retry must not see a failed fetch's files.
-        directory = receipt.parent / f'{self.run_id}-slides'
+        directory = self._run_directory(sid)
         try:
             directory.mkdir(parents=True, exist_ok=False)
             time.sleep(max(0, 3 - (time.monotonic() - self.last_request)))
@@ -1725,12 +1811,8 @@ class InstagramSlideAdapter:
                                      directory=directory, deadline=self.deadline)
             finally:
                 self.last_request = time.monotonic()
-        except BudgetExceeded as exc:
-            return {'kind': 'timeout' if exc.kind == 'source-time-limit' else 'carousel-not-readable'}
-        except subprocess.TimeoutExpired:
-            return {'kind': 'timeout'}
-        except OSError:
-            return {'kind': 'local-preparation-error'}
+        except (BudgetExceeded, subprocess.TimeoutExpired, OSError) as exc:
+            return self._local_failure(exc, 'carousel-not-readable')
         try:
             data = None if worker.returncode else json.loads(worker.stdout)
             outcome = data['outcome']
@@ -1755,6 +1837,78 @@ class InstagramSlideAdapter:
                            media_kind='mixed' if videos else 'image' if expected == 1 else 'carousel',
                            gaps=[f'Slide {n} is a video and was not read.' for n in videos], extra={})
 
+    def offer_folder(self, capture: dict) -> Path | None:
+        """Make the folder a user can drop screenshots into, without touching one that exists."""
+        root, sid = self.slides_root, capture['source_id']
+        if root is None or not re.fullmatch(r'instagram-[A-Za-z0-9_-]+', sid):
+            return None
+        try:
+            if folder := slides_folder(root, sid):
+                return folder
+            # The parsed date is the first ten characters and can never hold a path separator.
+            date = timestamp(capture['saved_at']).date().isoformat()
+            # A missing vault is a moved or unsynced one, and a new one in its place would go unseen.
+            if root.is_symlink() or not root.parent.is_dir():
+                return None
+            root.mkdir(exist_ok=True)
+            folder = root / f"{date} {sid.removeprefix('instagram-')}"
+            folder.mkdir(exist_ok=True)
+            return None if folder.is_symlink() else folder
+        except OSError:
+            return None
+
+    def from_folder(self, capture: dict) -> dict | None:
+        """Prepare the user's screenshots, or return None when there are none to use."""
+        if self.slides_root is None:
+            return None
+        sid = capture['source_id']
+        if kind := self._unusable(sid):
+            return {'kind': kind}
+        try:
+            folder = slides_folder(self.slides_root, sid)
+            if folder is None:
+                return None
+            listing = read_slides_folder(folder)
+            if listing['unsynced']:
+                return {'kind': 'slides-not-synced'}
+            images = listing['images']
+            if not images:
+                return None
+            if len(images) > SLIDE_LIMIT:
+                return {'kind': 'screenshots-over-limit'}
+            try:
+                listed = [path.lstat() for path in images]
+            except FileNotFoundError:
+                return {'kind': 'slides-not-synced'}
+            sizes = [info.st_size for info in listed]
+            if max(sizes) > SLIDE_BYTES or sum(sizes) > SOURCE_BYTES:
+                return {'kind': 'screenshots-over-limit'}
+            if self._helper() is None:
+                return {'kind': 'local-ocr-setup-error'}
+            directory = self._run_directory(sid)
+            directory.mkdir(parents=True, exist_ok=False)
+            frames, hashes = [], []
+            for number, (path, info) in enumerate(zip(images, listed), 1):
+                check_source_budget(directory, deadline=self.deadline)
+                if (screenshot := read_screenshot(path, info)) is None:
+                    return {'kind': 'slides-not-synced'}
+                data, extension = screenshot
+                copied = directory / f'slide-{number:02d}.{extension}'
+                copied.write_bytes(data)
+                frames.append({'slide': number, 'path': str(copied)})
+                hashes.append(hashlib.sha256(data).hexdigest())
+        except (BudgetExceeded, OSError) as exc:
+            return self._local_failure(exc, 'screenshots-over-limit')
+        count, ignored = len(frames), listing['ignored']
+        gaps = [f"{count} screenshot{'s' if count != 1 else ''} supplied, total unknown."]
+        if ignored:
+            gaps.append('1 file in the folder was not a supported image.' if ignored == 1 else
+                        f'{ignored} files in the folder were not supported images.')
+        result = self.finish(sid, directory, frames, caption='', expected=None, source='screenshots',
+                             media_kind='carousel', gaps=gaps, extra={'screenshot_sha256': hashes})
+        renamed = {'source-time-limit': 'timeout', 'source-disk-limit': 'screenshots-over-limit'}
+        return {'kind': renamed[result['kind']]} if result['kind'] in renamed else result
+
     def finish(self, sid: str, directory: Path, frames: list[dict], *, caption: str, expected: int | None,
                source: str, media_kind: str, gaps: list[str], extra: dict) -> dict:
         """OCR the slide images and write the receipt that lets an interrupted triage resume."""
@@ -1773,7 +1927,9 @@ class InstagramSlideAdapter:
                       # Screenshots have no expected total, so nothing shows that none are missing.
                       'kind': 'ready' if source == 'fetched' and slides_read == expected else 'partial',
                       'platform': 'instagram', 'media_kind': media_kind,
-                      'media_kind_evidence': {'origin': 'metadata', 'observed_at': datetime.now(timezone.utc).isoformat()},
+                      # The owner supplied screenshots, which makes them the authority on what the post is.
+                      'media_kind_evidence': {'origin': 'user-confirmed' if source == 'screenshots' else 'metadata',
+                                              'observed_at': datetime.now(timezone.utc).isoformat()},
                       'assets': {'frames': frames, 'ocr': str(ocr), 'ocr_sha256': hashlib.sha256(raw).hexdigest(),
                                  'caption': caption, 'slides_expected': expected, 'slides_read': slides_read,
                                  'slide_source': source,

@@ -614,5 +614,216 @@ class SlidePreparationTests(unittest.TestCase):
         self.assertFalse(self.receipt().exists())
 
 
+PNG = b'\x89PNG\r\n\x1a\n synthetic '
+
+
+class ScreenshotFolderTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.base = Path(scratch.name).resolve()
+        self.work = self.base / 'work'
+        self.work.mkdir()
+        install_stub_vision(self.work)
+        self.vault = self.base / 'vault'
+        self.vault.mkdir()
+        self.root = self.vault / 'slides'
+        self.capture = {'source_id': 'instagram-Ab-_1', 'saved_at': '2026-12-20T23:30:00-05:00'}
+        self.folder = self.root / '2026-12-20 Ab-_1'
+        self.adapter = p.InstagramSlideAdapter(self.work, 'run', self.root)
+
+    def add(self, *names, data=None, folder=None):
+        folder = folder or self.folder
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (folder / name).write_bytes(PNG + name.encode() if data is None else data)
+
+    def read(self, run_id='run'):
+        def worker(cmd, **kwargs):
+            self.assertEqual(Path(cmd[0]).name, 'vision-ocr')
+            return fixture_visual_command(cmd)
+        self.adapter.run_id = run_id
+        with patch('process.bounded_run', side_effect=worker):
+            return self.adapter.from_folder(self.capture)
+
+    def snapshot(self):
+        return {path.name: path.read_bytes() for path in self.folder.iterdir()}
+
+    def test_screenshots_become_partial_evidence(self):
+        names = [f'IMG_{n}.PNG' for n in range(1, 6)]
+        self.add(*names)
+        before = self.snapshot()
+        result = self.read()
+        assets = result['assets']
+        self.assertEqual((result['kind'], result['media_kind'], result['media_kind_evidence']['origin']),
+                         ('partial', 'carousel', 'user-confirmed'))
+        self.assertEqual((assets['slides_expected'], assets['slides_read'], assets['slide_source']),
+                         (None, 5, 'screenshots'))
+        self.assertEqual(assets['gaps'], ['No transcript: this is an image post.',
+                                          '5 screenshots supplied, total unknown.'])
+        self.assertEqual(assets['screenshot_sha256'],
+                         [hashlib.sha256(before[name]).hexdigest() for name in names])
+        copies = [Path(frame['path']) for frame in assets['frames']]
+        self.assertEqual([path.name for path in copies], [f'slide-{n:02d}.png' for n in range(1, 6)])
+        self.assertEqual({path.parent for path in copies}, {self.work / 'assets' / 'instagram-Ab-_1' / 'run-slides'})
+        self.assertEqual([path.read_bytes() for path in copies], [before[name] for name in names])
+        self.assertEqual(self.snapshot(), before)
+        p.verify_visual_evidence(assets, 'instagram-Ab-_1', self.work)
+
+    def test_names_sort_by_number(self):
+        self.add('IMG_1001.PNG', 'img_1000.png', 'IMG_999.PNG', 'b.png', 'B.png')
+        listed = [path.name for path in p.read_slides_folder(self.folder)['images']]
+        # A case-insensitive disk keeps only one of b.png and B.png.
+        self.assertEqual(listed[-3:], ['IMG_999.PNG', 'img_1000.png', 'IMG_1001.PNG'])
+        self.assertEqual(len(listed), len(list(self.folder.iterdir())))
+
+    def test_unfinished_files_keep_the_save_waiting(self):
+        self.add('IMG_1.PNG', 'IMG_2.PNG')
+        for name in ('IMG_3.PNG', '.IMG_3.PNG.icloud'):
+            with self.subTest(name=name):
+                self.add(name, data=b'' if not name.startswith('.') else b'placeholder')
+                self.assertEqual(self.read(name.strip('.')), {'kind': 'slides-not-synced'})
+                (self.folder / name).unlink()
+        self.add('IMG_3.PNG')
+        lstat, opener, opened = Path.lstat, Path.open, []
+
+        def dataless(path):
+            info = lstat(path)
+            if path.name != 'IMG_3.PNG':
+                return info
+            return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size, st_flags=0x40000000)
+
+        def record(path, *args, **kwargs):
+            opened.append(path.name)
+            return opener(path, *args, **kwargs)
+
+        # Only the file system can set the dataless flag, so it is reported for one file here.
+        with patch.object(Path, 'lstat', dataless), patch.object(Path, 'open', record):
+            self.assertEqual(self.read('dataless'), {'kind': 'slides-not-synced'})
+        self.assertNotIn('IMG_3.PNG', opened)
+        self.assertFalse((self.work / 'assets').exists())
+
+    def test_files_that_change_before_the_copy_keep_the_save_waiting(self):
+        changes = {'vanished': Path.unlink,
+                   'shorter': lambda path: path.write_bytes(PNG),
+                   'emptied': lambda path: path.write_bytes(b''),
+                   'replaced': lambda path: path.write_bytes(b'x' * path.stat().st_size)}
+        helper = self.adapter._helper
+        for name, change in changes.items():
+            with self.subTest(name):
+                self.add('IMG_1.PNG')
+
+                def alter(change=change):
+                    change(self.folder / 'IMG_1.PNG')
+                    return helper()
+
+                # The helper check runs between listing and copying.
+                with patch.object(self.adapter, '_helper', side_effect=alter):
+                    self.assertEqual(self.read(name), {'kind': 'slides-not-synced'})
+        self.assertFalse((self.work / 'assets' / 'instagram-Ab-_1' / 'prepared.json').exists())
+
+    def test_other_files_are_ignored_and_reported(self):
+        self.add('clip.mov', 'notes.txt', '.DS_Store', data=b'not an image')
+        (self.folder / 'sub.png').mkdir()
+        self.assertIsNone(self.read())
+        self.add('IMG_1.PNG')
+        result = self.read()
+        self.assertEqual(result['assets']['slides_read'], 1)
+        self.assertEqual(result['assets']['gaps'][1:], ['1 screenshot supplied, total unknown.',
+                                                        '2 files in the folder were not supported images.'])
+
+    def test_nothing_to_use_returns_none(self):
+        self.assertIsNone(self.read())
+        self.folder.mkdir(parents=True)
+        self.assertIsNone(self.read())
+        self.add('IMG_1.PNG')
+        self.adapter.slides_root = None
+        self.assertIsNone(self.read())
+        self.assertIsNone(self.adapter.offer_folder(self.capture))
+
+    def test_over_limit_folder_waits(self):
+        self.add(*[f'IMG_{n}.PNG' for n in range(21)])
+        self.assertEqual(self.read(), {'kind': 'screenshots-over-limit'})
+        for path in self.folder.iterdir():
+            path.unlink()
+        self.add('IMG_1.PNG')
+        with (self.folder / 'IMG_1.PNG').open('r+b') as stream:
+            stream.truncate(20 * 1024**2 + 1)
+        self.assertEqual(self.read(), {'kind': 'screenshots-over-limit'})
+        for n in range(1, 14):
+            self.add(f'IMG_{n}.PNG')
+            with (self.folder / f'IMG_{n}.PNG').open('r+b') as stream:
+                stream.truncate(20 * 1024**2)
+        self.assertEqual(self.read(), {'kind': 'screenshots-over-limit'})
+        self.assertFalse((self.work / 'assets').exists())
+
+    def test_local_failures_are_named(self):
+        self.add('IMG_1.PNG')
+        self.adapter.deadline = time.monotonic() - 1
+        self.assertEqual(self.read('late'), {'kind': 'timeout'})
+        self.adapter.deadline = None
+        with patch('process.read_frames', side_effect=p.BudgetExceeded('source-time-limit')):
+            self.assertEqual(self.read('slow-ocr'), {'kind': 'timeout'})
+        self.assertEqual(self.read('taken')['kind'], 'partial')
+        self.assertEqual(self.read('taken'), {'kind': 'local-preparation-error'})
+        self.capture['source_id'] = 'instagram-../x'
+        self.assertEqual(self.read('unsafe'), {'kind': 'identity-conflict'})
+        self.assertIsNone(self.adapter.offer_folder(self.capture))
+        self.capture['source_id'] = 'instagram-Ab-_1'
+        receipt = self.work / 'assets' / 'instagram-Ab-_1' / 'prepared.json'
+        receipt.unlink()
+        receipt.symlink_to(self.base / 'elsewhere.json')
+        self.assertEqual(self.read('linked'), {'kind': 'local-assets-unavailable'})
+        receipt.unlink()
+        (self.work / 'bin' / 'vision-ocr').unlink()
+        self.assertEqual(self.read('no-helper'), {'kind': 'local-ocr-setup-error'})
+
+    def test_links_cannot_reach_outside_the_folder(self):
+        outside = self.base / 'outside'
+        self.add('IMG_9.PNG', folder=outside)
+        self.add('IMG_1.PNG')
+        (self.folder / 'IMG_2.PNG').symlink_to(outside / 'IMG_9.PNG')
+        listing = p.read_slides_folder(self.folder)
+        self.assertEqual(([path.name for path in listing['images']], listing['ignored']), (['IMG_1.PNG'], 1))
+        linked = self.root / '2026-12-20 Cd'
+        linked.symlink_to(outside, target_is_directory=True)
+        self.capture['source_id'] = 'instagram-Cd'
+        self.assertIsNone(self.read())
+        self.assertIsNone(self.adapter.offer_folder(self.capture))
+        other = self.base / 'other-vault'
+        other.mkdir()
+        (other / 'slides').symlink_to(self.root, target_is_directory=True)
+        self.adapter.slides_root = other / 'slides'
+        self.capture['source_id'] = 'instagram-Ab-_1'
+        self.assertIsNone(self.read())
+        self.assertIsNone(self.adapter.offer_folder(self.capture))
+
+    def test_folder_is_created_once(self):
+        self.assertEqual(self.adapter.offer_folder(self.capture), self.folder)
+        self.assertTrue(self.folder.is_dir())
+        later = {**self.capture, 'saved_at': '2026-12-22T08:00:00Z'}
+        self.assertEqual(self.adapter.offer_folder(later), self.folder)
+        self.assertEqual(list(self.root.iterdir()), [self.folder])
+        with self.assertRaises(p.InputError):
+            self.adapter.offer_folder({'source_id': 'instagram-New', 'saved_at': '../../x'})
+        self.assertEqual(list(self.root.iterdir()), [self.folder])
+
+    def test_missing_vault_is_not_recreated(self):
+        self.adapter.slides_root = self.base / 'gone' / 'slides'
+        self.assertIsNone(self.adapter.offer_folder(self.capture))
+        self.assertFalse((self.base / 'gone').exists())
+
+    def test_post_id_match_is_exact_and_prefers_images(self):
+        self.add('IMG_1.PNG', folder=self.root / '2026-11-30 ab-_1')
+        self.add('IMG_1.PNG', folder=self.root / '2026-12-01 xAb-_1')
+        self.assertIsNone(p.slides_folder(self.root, 'instagram-Ab-_1'))
+        empty = self.root / '2026-12-01 Ab-_1'
+        empty.mkdir()
+        self.folder.mkdir()
+        self.assertEqual(p.slides_folder(self.root, 'instagram-Ab-_1'), empty)
+        self.add('IMG_1.PNG')
+        self.assertEqual(p.slides_folder(self.root, 'instagram-Ab-_1'), self.folder)
+
+
 if __name__ == '__main__':
     unittest.main()
