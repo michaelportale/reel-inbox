@@ -2,7 +2,7 @@
 
 Turns the Instagram videos, Instagram carousels and TikTok videos I save into reviewed Markdown notes in an Obsidian vault, plus a weekly digest of at most three worth acting on. Saved posts rarely get opened again; this checks each one's claim and tells you whether it is worth your time. Licensed under the [MIT License](LICENSE).
 
-**Status:** a personal tool I run on demand on one Mac. Public Instagram videos and (opt-in) TikTok videos work end to end. Instagram carousels are supported by fetching the slides or by adding screenshots, but the finished code has not yet run against Instagram. What has been confirmed is under [Limits](#limits). The offline test suite covers the queue, the safety checks and the publisher; the live retrieval path is not exercised in CI.
+**Status:** a personal tool I run on demand on one Mac. Public Instagram videos and (opt-in) TikTok videos work end to end. Instagram photo carousels work by fetching the slides or by adding screenshots. What has been confirmed so far is under [Limits](#limits). The offline test suite covers the queue, the safety checks and the publisher; the live retrieval path is not exercised in CI.
 
 ## Problem
 
@@ -92,7 +92,7 @@ The tests are all offline: simulated sources and fake subprocess and network bou
 
 ## Limits
 
-- **Carousel fetching can break at any time.** Confirmed 2026-12-22 with instaloader 4.16.1: a test script fetched three photo carousels without a login (24 of 24 slides), and local OCR read text from every slide. The finished code has not yet run against Instagram. Posts mixing photos and videos, single photos and iPhone screenshots have only been tested with synthetic data. When a fetch fails, the save can use screenshots instead; see [docs/setup.md](docs/setup.md#instagram-carousels).
+- **Carousel fetching can break at any time.** Confirmed 2026-12-22 with instaloader 4.16.1: the finished code fetched a saved photo carousel without a login, 7 of 7 slides, and local OCR read text from every slide. An earlier test script did the same for three other carousels (24 of 24 slides). The screenshot route was checked on the same save, with the refusal staged and phone-sized stand-in images (PNG and HEIC) made from the slides. Screenshots taken on an iPhone, posts mixing photos and videos, and single photos have not been tried for real. When a fetch fails, the save can use screenshots instead; see [docs/setup.md](docs/setup.md#instagram-carousels).
 - **Not supported:** video slides inside a carousel (listed as gaps), TikTok photo posts, and Instagram `/share/` links to carousels.
 - **Public posts only.** No authenticated retrieval; private or removed posts stay blocked.
 - **Evidence has gaps.** Whisper mishears names, and OCR can miss or misread brief on-screen text (up to 24 frames per video, from scene changes plus sparse sampling). OCR locates text; confirm exact wording in the frame. Notes are meant to be reviewed, not trusted.

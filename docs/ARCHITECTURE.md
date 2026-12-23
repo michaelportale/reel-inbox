@@ -32,7 +32,7 @@ ReelInbox turns saved Instagram videos and carousels, and TikTok videos, into re
 - `/p/` links try slides first, and `/reel/`, `/reels/` and `/tv/` links try video first. Each can fall back to the other path. `/share/` links use only the video path, so a carousel behind one becomes `not-video`.
 - A refused slide fetch (`carousel-fetch-unavailable`) never closes a save and does not stop the batch. After two different posts are refused in one run, that run makes no more slide fetches, and the saves it passes over wait as `carousel-fetch-skipped`. Waiting slide saves take turns by last attempt; a skip does not count as one.
 - Slide evidence uses the same `frames` and `ocr.json` as video, with `slide` in place of `seconds`. Fetched posts record the expected slide count; screenshots record null, so they are always `partial`.
-- Slide fetching was confirmed 2026-12-22 with instaloader 4.16.1 by a test script on three photo carousels. The finished code has not yet run against Instagram.
+- Slide fetching was confirmed 2026-12-22 with instaloader 4.16.1: one saved photo carousel with the finished code, and three others with an earlier test script.
 - TikTok is enabled with `tiktok_enabled` in local config. Video slides and TikTok photo posts are not supported.
 - Transcription needs Apple Silicon/MLX and a local model directory; nothing is downloaded automatically. Local transcription does not make agent triage local.
 

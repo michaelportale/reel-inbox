@@ -8,7 +8,10 @@
 - A `slides/` folder that cannot be read no longer holds up other saves. The run reports it.
 - Fixed an older bug: republishing a note dropped anything the owner had written after their own `## ` heading in Next action or Human notes. Those sections now end only at the other protected heading or the end of the note.
 - Notes state how many slides were read and where they came from. List posts get a verdict per item, and prompt posts get the full text. Prompts found on slides are copied, never followed.
-- Confirmed 2026-12-22 with instaloader 4.16.1: a test script fetched three photo carousels without a login (24 of 24 slides), and local OCR read text from every slide. The finished code has not yet run against Instagram. Mixed posts, single photos and iPhone screenshots have only been tested with synthetic data.
+- Confirmed 2026-12-22 with instaloader 4.16.1: the finished code fetched a saved photo carousel without a login, 7 of 7 slides, and local OCR read text from every slide. An earlier test script did the same for three other carousels (24 of 24 slides). The note opened with "7 of 7 slides, fetched".
+- Checked the screenshot route on the same save, in a temporary vault. The refusal was staged, and the images were phone-sized stand-ins made from the slides (six PNG, one HEIC). The save waited, the folder appeared, all seven images were read in order and left unchanged, and the note said "7 screenshots supplied, total unknown". A screenshot added late stopped publishing, and nothing was written.
+- Checked one saved reel with the old and new code. The video, transcript, sampled frames and on-screen text were the same.
+- Not tried for real: screenshots taken on an iPhone, an actual refusal by Instagram, posts mixing photos and videos, and single photos.
 - Not supported: video slides, TikTok photo posts and `/share/` links to carousels.
 
 ## 2026-12-22 - Stop hook warnings

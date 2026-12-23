@@ -102,7 +102,7 @@ Instagram carousels and single photos become notes too. Save them with the same 
 1. **Fetch.** `process.py` downloads the slides without a login. You do nothing extra.
 2. **Screenshots.** If the fetch fails, you add screenshots to a folder in the vault. If the folder holds images, the tool uses them and skips the fetch.
 
-**What has been confirmed.** Confirmed 2026-12-22 with instaloader 4.16.1: a test script fetched three photo carousels without a login (24 of 24 slides), and local OCR read text from every slide. The finished code has not yet run against Instagram. Posts mixing photos and videos, single photos and iPhone screenshots have only been tested with synthetic data.
+**What has been confirmed.** Confirmed 2026-12-22 with instaloader 4.16.1: the finished code fetched a saved photo carousel without a login, 7 of 7 slides, and local OCR read text from every slide. An earlier test script did the same for three other carousels (24 of 24 slides). The screenshot route was checked on the same save, with the refusal staged and phone-sized stand-in images (PNG and HEIC) made from the slides. Screenshots taken on an iPhone, posts mixing photos and videos, and single photos have not been tried for real.
 
 Instagram can change this at any time. If fetches start failing, first check for a [newer instaloader release](https://github.com/instaloader/instaloader/releases). To use one, change the version in `requirements.txt`, run the requirements install again and run the tests. The offline tests do not prove that fetching works.
 
