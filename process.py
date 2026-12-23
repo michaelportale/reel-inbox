@@ -37,6 +37,10 @@ BLOCKED = {'not-video', 'removed', 'private', 'unresolved-url', 'retrieval-faile
 REFUSED = {'unsupported-url', 'unsupported-platform', 'unsafe-redirect', 'duration-limit'}
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
 MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'unknown'}
+SLIDE_LIMIT = 20
+SLIDE_PAGE_BYTES = 5 * 1024**2
+SLIDE_BYTES = 20 * 1024**2
+SLIDE_POST_BYTES = 100 * 1024**2
 
 
 class InputError(ValueError):
@@ -285,6 +289,136 @@ def resolve_tiktok_short(url: str, request: Callable, *, resolver: Callable = pu
         return {'kind': 'network'}
     except (ValueError, KeyError, TypeError):
         return {'kind': 'unsafe-redirect'}
+
+
+class SlideStop(BaseException):
+    """Ends a slide fetch from inside instaloader, whose own handlers would retry or hide an Exception."""
+    def __init__(self, outcome: str):
+        self.outcome = outcome
+        super().__init__(outcome)
+
+
+def slide_request_allowed(url: str) -> bool:
+    # requests reads a backslash as the end of the host and urlsplit does not, so both are refused outright.
+    if not isinstance(url, str) or '\\' in url or any(ord(c) < 33 for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname or '', parts.port
+    except ValueError:
+        return False
+    return (parts.scheme == 'https' and parts.username is None and parts.password is None and port in {None, 443}
+            and re.fullmatch(r'[a-z0-9.-]+', host) is not None
+            and (host == 'www.instagram.com' or host.endswith(('.cdninstagram.com', '.fbcdn.net'))))
+
+
+def image_extension(data: bytes) -> str | None:
+    if data.startswith(b'\xff\xd8\xff'):
+        return 'jpg'
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'png'
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return 'webp'
+    # MP4 video shares the ftyp box, so only the still-image brands count.
+    if data[4:8] == b'ftyp' and data[8:12] in {b'heic', b'heix', b'heim', b'heis', b'mif1'}:
+        return 'heic'
+    return None
+
+
+def fetch_slides(code: str, directory: Path) -> dict:
+    """Download one public post's images with no login. Runs only in its own worker process.
+
+    Every request goes through one guard, and anything fatal is decided there.
+    """
+    import instaloader
+    import requests
+    original = requests.Session.request
+    received = 0
+    last = -math.inf
+
+    def guarded(session, method, url, **kwargs):
+        nonlocal received, last
+        if not slide_request_allowed(url):
+            raise SlideStop('carousel-fetch-unavailable')
+        time.sleep(max(0, 3 - (time.monotonic() - last)))
+        session.trust_env = False
+        kwargs.update(allow_redirects=False, stream=True, timeout=25)
+        page = urlsplit(url).hostname == 'www.instagram.com'
+        chunks, size = [], 0
+        try:
+            response = original(session, method, url, **kwargs)
+            try:
+                status = response.status_code
+                if status == 429:
+                    raise SlideStop('rate-limit')
+                if status == 404 and page:
+                    raise SlideStop('post-unavailable')
+                if status != 200:
+                    raise SlideStop('carousel-fetch-unavailable')
+                for chunk in response.iter_content(65536):
+                    size += len(chunk)
+                    received += len(chunk)
+                    if size > (SLIDE_PAGE_BYTES if page else SLIDE_BYTES) or received > SLIDE_POST_BYTES:
+                        raise SlideStop('carousel-not-readable')
+                    chunks.append(chunk)
+            finally:
+                response.close()
+        except requests.exceptions.Timeout:
+            raise SlideStop('timeout')
+        except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
+            # A read that times out part way through a body arrives as a ConnectionError.
+            timed_out = exc.args and type(exc.args[0]).__name__ == 'ReadTimeoutError'
+            raise SlideStop('timeout' if timed_out else 'network')
+        finally:
+            last = time.monotonic()
+        response._content, response._content_consumed = b''.join(chunks), True
+        return response
+
+    requests.Session.request = guarded
+    try:
+        loader = instaloader.Instaloader(quiet=True, max_connection_attempts=1, request_timeout=25,
+                                         iphone_support=False, download_comments=False, save_metadata=False)
+        # quiet does not cover errors, and stdout carries the result.
+        loader.context.error = lambda *args, **kwargs: None
+        post = instaloader.Post.from_shortcode(loader.context, code)
+        if post.shortcode != code:
+            return {'outcome': 'identity-conflict'}
+        kind = post.typename
+        if kind == 'GraphVideo':
+            return {'outcome': 'video'}
+        if kind == 'GraphImage':
+            media = [(False, post.url)]
+        elif kind == 'GraphSidecar':
+            media = [(node.is_video, node.display_url) for node in post.get_sidecar_nodes()]
+        else:
+            return {'outcome': 'carousel-fetch-unavailable'}
+        if len(media) > SLIDE_LIMIT or all(is_video for is_video, _ in media):
+            return {'outcome': 'carousel-not-readable'}
+        slides = []
+        for number, (is_video, url) in enumerate(media, 1):
+            if is_video:
+                slides.append({'slide': number, 'kind': 'video'})
+                continue
+            data = loader.context._session.get(url).content
+            extension = image_extension(data)
+            if extension is None:
+                return {'outcome': 'carousel-fetch-unavailable'}
+            name = f'slide-{number:02d}.{extension}'
+            with (directory / name).open('xb') as handle:
+                handle.write(data)
+            slides.append({'slide': number, 'kind': 'image', 'file': name})
+        return {'outcome': 'fetched', 'shortcode': code, 'caption': post.caption or '',
+                'expected': len(media), 'slides': slides}
+    except SlideStop as stop:
+        return {'outcome': stop.outcome}
+    except instaloader.LoginRequiredException:
+        return {'outcome': 'post-unavailable'}
+    except instaloader.PostChangedException:
+        return {'outcome': 'identity-conflict'}
+    except Exception:
+        return {'outcome': 'carousel-fetch-unavailable'}
+    finally:
+        requests.Session.request = original
 
 
 def read_snapshot(path: Path) -> list[dict]:
@@ -733,7 +867,7 @@ def frame_position(frame: dict) -> dict:
     """Where an image sits in its source: a video time or a carousel slide, never both."""
     if ('seconds' in frame) != ('slide' in frame):
         if 'slide' in frame:
-            if type(frame['slide']) is int and 1 <= frame['slide'] <= 20:
+            if type(frame['slide']) is int and 1 <= frame['slide'] <= SLIDE_LIMIT:
                 return {'slide': frame['slide']}
         elif type(frame['seconds']) in (float, int) and 0 <= frame['seconds'] < math.inf:
             return {'seconds': frame['seconds']}
@@ -1739,15 +1873,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--config', type=Path, help='Local JSON with absolute vault and model paths; defaults to WORK/config.json.')
     parser.add_argument('--publish', type=Path, help='Publish an agent-reviewed JSON bundle with note/digest preconditions.')
     parser.add_argument('--transcribe', type=Path, help=argparse.SUPPRESS)
+    parser.add_argument('--fetch-slides', metavar='CODE', help=argparse.SUPPRESS)
     parser.add_argument('--model', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--output', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--reopen', action='append', default=[], metavar='SOURCE_ID', help='Explicitly reset a source retry allowance.')
     args = parser.parse_args(argv)
-    if sum(bool(mode) for mode in (args.preview, args.publish, args.transcribe)) > 1:
-        parser.error('--preview, --publish and --transcribe are mutually exclusive.')
+    # An empty code is still a request for the worker, not for a full run.
+    fetching = args.fetch_slides is not None
+    if sum(bool(mode) for mode in (args.preview, args.publish, args.transcribe, fetching)) > 1:
+        parser.error('--preview, --publish, --transcribe and --fetch-slides are mutually exclusive.')
     if args.preview and (not args.inbox or not args.notes):
         parser.error('--preview requires --inbox and --notes; no vault path is assumed.')
     try:
+        if fetching:
+            if (not re.fullmatch(r'[A-Za-z0-9_-]+', args.fetch_slides)
+                    or not args.output or not args.output.is_dir()):
+                raise InputError('Slide fetching requires a post code and an existing output directory.')
+            print(json.dumps(fetch_slides(args.fetch_slides, args.output)))
+            return 0
         if args.transcribe:
             if not args.model or not args.output or not args.model.is_dir():
                 raise InputError('Transcription requires an existing local model and output path.')
