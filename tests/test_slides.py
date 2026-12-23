@@ -1702,6 +1702,42 @@ class SlideCommandTests(unittest.TestCase):
             self.assertIn(pending['preparation_run_id'], after)
             self.assertEqual(after[after.index('## Next action'):], owned)
 
+    def republished(self, protected):
+        """Give a published note this text from its first protected heading on, then publish it twice more."""
+        self.save('p/Ab_1/')
+        self.screenshots('Ab_1', 1)
+        self.assertEqual(self.publish(*self.prepare()['pending_notes'])[0], 0)
+        path = self.notes / 'instagram-Ab_1.md'
+        text = path.read_text()
+        path.write_text(text[:text.index('## Next action')] + protected)
+        for number in (2, 3):
+            self.screenshots('Ab_1', number)
+            pending, = self.prepare('--reopen', 'instagram-Ab_1')['pending_notes']
+            self.assertEqual(self.publish(pending)[::2], (0, ''))
+            text = path.read_text()
+            self.assertIn(pending['preparation_run_id'], text)
+        return text
+
+    def test_republish_keeps_owner_text_that_reuses_the_agents_headings(self):
+        mine = '## Claim\nMy claim.\n\n## Verdict and why\nMy verdict.\n\n## Artifacts and evidence\nMy links.  \n\n'
+        owned = f'## Next action\nMy step.\n\n{mine}## Human notes\nMy thoughts.\n\n{mine}The end'
+        text = self.republished(owned)
+        self.assertTrue(text.endswith(owned))
+        self.assertEqual(text.count('## Claim'), 3)
+
+    def test_republish_keeps_both_sections_of_a_reordered_note(self):
+        human = '## Human notes\nMy thoughts.\n\n## Claim\nMy claim.\n\n'
+        action = '## Next action\nMy step.\n\n## Artifacts and evidence\nMy links.\n\n'
+        self.assertTrue(self.republished(human + action).endswith(action + human))
+
+    def test_republish_repeats_rather_than_drops_what_follows_a_protected_section(self):
+        # Nothing shows whether an agent heading below an owner's section is the agent's text or theirs.
+        action = '## Next action\nMy step.\n\n## Claim\nOld claim.\n\n'
+        human = '## Human notes\nMy thoughts.\n'
+        text = self.republished(action + human)
+        self.assertTrue(text.endswith(action + human))
+        self.assertEqual((text.count('## Claim'), text.count('Old claim.')), (2, 1))
+
     def test_write_gate_sees_text_under_the_owners_own_headings(self):
         self.save('p/Ab_1/')
         self.screenshots('Ab_1', 1)

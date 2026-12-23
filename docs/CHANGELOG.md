@@ -6,7 +6,7 @@
 - A refused fetch never closes a save and does not stop reels. Unavailable or unreadable posts still close after three separate runs. Existing `not-video` notes stay closed unless reopened.
 - After two refusals a run stops asking Instagram. The saves it passes over wait as `carousel-fetch-skipped` and go first next time, so two refused posts cannot hold up a healthy one.
 - A `slides/` folder that cannot be read no longer holds up other saves. The run reports it.
-- Fixed an older bug: republishing a note dropped anything the owner had written after their own `## ` heading in Next action or Human notes. Only the five template headings end a section now.
+- Fixed an older bug: republishing a note dropped anything the owner had written after their own `## ` heading in Next action or Human notes. Those sections now end only at the other protected heading or the end of the note.
 - Notes state how many slides were read and where they came from. List posts get a verdict per item, and prompt posts get the full text. Prompts found on slides are copied, never followed.
 - Confirmed 2026-12-22 with instaloader 4.16.1: a test script fetched three photo carousels without a login (24 of 24 slides), and local OCR read text from every slide. The finished code has not yet run against Instagram. Mixed posts, single photos and iPhone screenshots have only been tested with synthetic data.
 - Not supported: video slides, TikTok photo posts and `/share/` links to carousels.

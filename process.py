@@ -1092,21 +1092,17 @@ def reconcile_notes(notes_dir: Path, cache: dict, *, prior_index: list[dict] | N
     return result
 
 
-# The note template: each heading and the bundle field that fills it, in the order they are written.
-NOTE_SECTIONS = {'Claim': 'claim', 'Verdict and why': 'verdict', 'Artifacts and evidence': 'artifacts',
-                 'Next action': 'next_action', 'Human notes': 'human_notes'}
-
-
 def human_sections(body: str) -> dict:
+    """Return each owner section whole, up to the next owner section or the end of the note."""
     sections = {}
-    # The owner may write headings of their own, so only the template's headings end a section.
+    # The owner may write any other heading, even one the agent uses. The publisher puts these sections last,
+    # so what follows them is the owner's; in a rearranged note, repeating agent text beats losing theirs.
     headings = [match for match in re.finditer(r'^## (.+)\s*$', body, re.MULTILINE)
-                if match[1].strip() in NOTE_SECTIONS]
+                if match[1].strip() in {'Next action', 'Human notes'}]
     for index, match in enumerate(headings):
-        if match[1].strip() in {'Next action', 'Human notes'}:
-            if match[1].strip() in sections:
-                raise ConflictError('Duplicate protected headings; preserve the note for review.')
-            sections[match[1].strip()] = body[match.start():headings[index + 1].start() if index + 1 < len(headings) else len(body)]
+        if match[1].strip() in sections:
+            raise ConflictError('Duplicate protected headings; preserve the note for review.')
+        sections[match[1].strip()] = body[match.start():headings[index + 1].start() if index + 1 < len(headings) else len(body)]
     return sections
 
 
@@ -2169,7 +2165,9 @@ def render_note(metadata: dict, title: str, sections: dict, previous: str | None
         raise InputError('Note title must be one line.')
     body = '# ' + title + '\n\n'
     protected = human_sections(parse_note(previous)['body']) if previous else {}
-    for heading, key in NOTE_SECTIONS.items():
+    for heading, key in [('Claim', 'claim'), ('Verdict and why', 'verdict'),
+                         ('Artifacts and evidence', 'artifacts'), ('Next action', 'next_action'),
+                         ('Human notes', 'human_notes')]:
         body += protected.get(heading, f'## {heading}\n\n{sections.get(key, "")}\n\n')
     return '---\n' + yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True) + '---\n' + body
 

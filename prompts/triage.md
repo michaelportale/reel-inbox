@@ -133,7 +133,7 @@ Body headings:
 - `## Next action`: proposed action for a new note; preserve the user's version thereafter.
 - `## Human notes`: preserve verbatim.
 
-The user may add `## ` headings of their own inside the last two sections, or after them. The publisher keeps that text as part of the section it follows. Only the five headings above end a section.
+The user may add `## ` headings of their own inside the last two sections, or after them. The publisher keeps that text as part of the section it follows. Only `## Next action` and `## Human notes` start or end a protected section.
 
 Before overwriting, show a concise proposed-change summary. Re-read immediately before writing and compare with the version used during preparation. Use the script's `safe_write_note` helper, or apply the same checks: preserve `review`, `acted_on`, `reference_only`, next action, human notes, digest history, original aliases and unknown custom fields. If any intervening change or ambiguity is observed, leave the note intact and report it. This reduces conflicts but is not an iCloud transaction guarantee.
 
