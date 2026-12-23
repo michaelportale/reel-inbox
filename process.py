@@ -40,8 +40,8 @@ BLOCKED = {'not-video', 'removed', 'private', 'unresolved-url', 'retrieval-faile
 REFUSED = {'unsupported-url', 'unsupported-platform', 'unsafe-redirect', 'duration-limit',
            'post-unavailable', 'carousel-not-readable'}
 # Why an image post is still waiting; the owner can usually help by adding screenshots.
-SLIDE_WAITING = {'carousel-fetch-unavailable', 'post-unavailable', 'carousel-not-readable',
-                 'slides-not-synced', 'screenshots-over-limit'}
+SLIDE_WAITING = {'carousel-fetch-unavailable', 'carousel-fetch-skipped', 'post-unavailable',
+                 'carousel-not-readable', 'slides-not-synced', 'screenshots-over-limit'}
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
 MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'unknown'}
 SLIDE_LIMIT = 20
@@ -1865,9 +1865,9 @@ class InstagramSlideAdapter:
         sid = capture['source_id']
         if kind := self._unusable(sid):
             return {'kind': kind}
-        # Two refused posts in one run mean Instagram is refusing us, so stop asking.
+        # Two refused posts in one run mean Instagram is refusing us, so stop asking. This post was not refused.
         if len(self.refused) >= 2:
-            return {'kind': 'carousel-fetch-unavailable'}
+            return {'kind': 'carousel-fetch-skipped'}
         if self._helper() is None:
             return {'kind': 'local-ocr-setup-error'}
         code = sid.removeprefix('instagram-')
@@ -2088,9 +2088,10 @@ class MediaAdapter:
         if os.path.lexists(receipt) and not capture.get('refresh_requested'):
             return self._attempt(self.instagram.prepare, capture)
 
-        def slide_result(result):
+        def slide_result(result, asked=True):
             # The kind alone does not say which path failed, and only slide saves take turns in the queue.
-            return result if result['kind'] in {'ready', 'partial'} else {**result, 'slide_attempt': True}
+            # A save that was passed over has not had its turn.
+            return {**result, 'slide_attempt': True} if asked and result['kind'] not in {'ready', 'partial'} else result
 
         if (supplied := self.slides.from_folder(capture)) is not None:
             return slide_result(supplied)
@@ -2107,25 +2108,27 @@ class MediaAdapter:
             # The video clock started before its command ran, which may have used up the whole gap.
             self.last_request = time.monotonic()
         result = slides = self._attempt(self.slides.fetch, capture)
+        skipped = slides['kind'] == 'carousel-fetch-skipped'
         refused = slides['kind'] == 'carousel-fetch-unavailable'
         # A broken or slow fetcher says nothing about the post, which may still be a working video.
         fetcher_failed = slides['kind'] in {'local-fetch-setup-error', 'timeout'}
-        if post_link and (refused or fetcher_failed or slides['kind'] == 'video'):
+        if post_link and (refused or skipped or fetcher_failed or slides['kind'] == 'video'):
             result = self._attempt(self.instagram.prepare, capture)
             if fetcher_failed:
                 if result['kind'] not in {'ready', 'partial', 'rate-limit', 'network'}:
                     result = slides
-            # After a refusal, an unclear answer from the video path says nothing new about the post.
-            elif not_video(result) or (refused and result['kind'] in {'login', 'ambiguous'}):
-                result = unavailable
+            # Without the slides, an unclear answer from the video path says nothing new about the post.
+            elif not_video(result) or ((refused or skipped) and result['kind'] in {'login', 'ambiguous'}):
+                result = slides if skipped else unavailable
         elif slides['kind'] == 'video':
             result = unavailable
         # Screenshots help only when the slides failed for a reason that another run may not fix.
-        slides_failed = (slides['kind'] not in {'ready', 'partial', 'video', 'rate-limit', 'network'}
+        slides_failed = (slides['kind'] not in {'ready', 'partial', 'video', 'rate-limit', 'network',
+                                                'carousel-fetch-skipped'}
                          and not slides['kind'].startswith('local-'))
         if result == unavailable or (slides_failed and result['kind'] not in {'ready', 'partial'}):
             self.slides.offer_folder(capture)
-        return slide_result(result)
+        return slide_result(result, asked=not skipped)
 
 
 def checked_existing(path: Path, expected: str | None) -> str | None:

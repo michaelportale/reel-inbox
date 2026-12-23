@@ -604,7 +604,7 @@ class SlidePreparationTests(unittest.TestCase):
         self.assertEqual(self.fetch({'outcome': 'video'}, code='V'), {'kind': 'video'})
         self.fetch(refusal, code='B')
         self.assertEqual(len(self.fetches), 4)
-        self.assertEqual(self.fetch(self.fetched(1, code='C'), code='C'), {'kind': 'carousel-fetch-unavailable'})
+        self.assertEqual(self.fetch(self.fetched(1, code='C'), code='C'), SKIPPED)
         self.assertEqual(len(self.fetches), 4)
         self.assertEqual(self.adapter.refused, {'instagram-A', 'instagram-B'})
 
@@ -619,6 +619,7 @@ class SlidePreparationTests(unittest.TestCase):
         self.assertFalse(self.receipt().exists())
 
 
+SKIPPED = {'kind': 'carousel-fetch-skipped'}
 PNG = b'\x89PNG\r\n\x1a\n synthetic '
 
 
@@ -910,6 +911,7 @@ class SlideRoutingTests(unittest.TestCase):
 
     def run_batch(self, captures, cache):
         self.new_adapter()
+        self.calls = []
         self.now += timedelta(days=1)
         selected = p.select_batch(captures, cache, self.now)
         return p.run_batch(selected, self.adapter.prepare, cache, self.run_id,
@@ -1152,7 +1154,8 @@ class SlideRoutingTests(unittest.TestCase):
             stream.truncate(p.SLIDE_BYTES + 1)
         waiting = {'refused': 'carousel-fetch-unavailable', 'empty': 'slides-not-synced',
                    'huge': 'screenshots-over-limit'}
-        self.assertEqual({'post-unavailable', 'carousel-not-readable', *waiting.values()}, p.SLIDE_WAITING)
+        self.assertEqual({'post-unavailable', 'carousel-not-readable', 'carousel-fetch-skipped', *waiting.values()},
+                         p.SLIDE_WAITING)
         for code, kind in waiting.items():
             with self.subTest(kind):
                 captures, cache = [self.capture(f'p/{code}/')], p.new_cache()
@@ -1172,14 +1175,78 @@ class SlideRoutingTests(unittest.TestCase):
             return [c['source_id'].removeprefix('instagram-')
                     for c in p.select_batch([*captures, *extra], cache, self.now)]
 
-        self.run_batch(captures, cache)
-        self.run_batch(captures, cache)
-        # Run two reached the two new saves first, then the eight oldest; C08 and C09 were left out.
-        self.assertEqual(order(), ['C08', 'C09', *(f'C{n:02d}' for n in range(8))])
-        self.run_batch(captures, cache)
-        self.assertEqual(order()[:2], ['C10', 'C11'])
+        asked = []
+        for _ in range(6):
+            self.run_batch(captures, cache)
+            asked.append([code for kind, code in self.calls if kind == 'slides'])
+        # Two refusals end each run's fetches. New saves go first, then the ones that were passed over.
+        self.assertEqual(asked, [['C00', 'C01'], ['C10', 'C11'], ['C02', 'C03'], ['C04', 'C05'],
+                                 ['C06', 'C07'], ['C08', 'C09']])
+        # Once each has been refused, the oldest refusal is next.
+        self.assertEqual(order()[:4], ['C00', 'C01', 'C10', 'C11'])
         new = self.capture('p/New/', '2026-12-19T00:00:00Z')
-        self.assertEqual(order([new])[:3], ['New', 'C10', 'C11'])
+        self.assertEqual(order([new])[:3], ['New', 'C00', 'C01'])
+
+    def refuse_two(self):
+        """Use up this run's fetches, as two refused posts do."""
+        self.adapter.slides.refused = {'instagram-X', 'instagram-Y'}
+
+    def test_healthy_carousel_gets_its_turn_after_two_refused_ones(self):
+        captures = [self.capture(f'p/{code}/', f'2026-11-0{n}T00:00:00Z') for n, code in
+                    enumerate(('Dead1', 'Dead2', 'Good'), 1)]
+        self.slides.update(Dead1=REFUSAL, Dead2=REFUSAL, Good='ready')
+        self.videos.update({code: NOT_VIDEO for code in ('Dead1', 'Dead2', 'Good')})
+        cache = p.new_cache()
+        first = self.run_batch(captures, cache)['attempts']
+        self.assertEqual([(entry['temporary_reason'], 'last_attempt_at' in entry) for entry in first],
+                         [('carousel-fetch-unavailable', True)] * 2 + [('carousel-fetch-skipped', False)])
+        second = self.run_batch(captures, cache)['attempts']
+        self.assertEqual((second[0]['source_id'], second[0]['outcome']), ('instagram-Good', 'ready'))
+
+    def test_skipped_post_link_still_tries_video_once(self):
+        for index, (answer, expected) in enumerate((
+                ('ready', 'ready'), (NOT_VIDEO, 'carousel-fetch-skipped'), (LOGIN, 'carousel-fetch-skipped'),
+                ('ERROR: something else', 'carousel-fetch-skipped'), ('HTTP Error 429', 'rate-limit'),
+                ('network is unreachable', 'network'),
+                (subprocess.TimeoutExpired('metadata', 90), 'timeout'))):
+            with self.subTest(answer=answer):
+                code = f'S{index}'
+                self.videos[code] = answer
+                self.new_adapter()
+                self.refuse_two()
+                self.calls = []
+                cache, capture = p.new_cache(), self.capture(f'p/{code}/')
+                manifest = p.run_batch(p.select_batch([capture], cache, self.now), self.adapter.prepare, cache,
+                                       self.run_id, resolve=self.adapter.resolve, now=self.now)
+                entry, = manifest['attempts']
+                self.assertEqual(entry['temporary_reason'] or entry['outcome'], expected)
+                self.assertEqual((self.calls, manifest['messages']), ([('video', code)], []))
+                self.assertNotIn('last_attempt_at', entry)
+        self.assertFalse(self.root.exists())
+
+    def test_skipped_reel_link_waits_without_a_folder(self):
+        self.videos['A'] = NOT_VIDEO
+        self.new_adapter()
+        self.refuse_two()
+        self.assertEqual(self.adapter.prepare({'source_id': 'instagram-A',
+                                               'retrieval_url': 'https://www.instagram.com/reel/A/'})['kind'],
+                         'carousel-fetch-skipped')
+        self.assertFalse(self.root.exists())
+
+    def test_skipping_keeps_an_earlier_turn_and_never_closes_a_save(self):
+        captures, cache = [self.capture('p/A/')], p.new_cache()
+        self.slides['A'], self.videos['A'] = REFUSAL, NOT_VIDEO
+        self.run_batch(captures, cache)
+        stamp = self.now.isoformat()
+        for _ in range(4):
+            self.new_adapter()
+            self.refuse_two()
+            self.now += timedelta(days=1)
+            manifest = p.run_batch(p.select_batch(captures, cache, self.now), self.adapter.prepare, cache,
+                                   self.run_id, resolve=self.adapter.resolve, now=self.now)
+            entry, = manifest['attempts']
+            self.assertEqual((entry['temporary_reason'], entry['outcome'], entry['ambiguous_failures'],
+                              entry['last_attempt_at']), ('carousel-fetch-skipped', None, 0, stamp))
 
     def test_waiting_reels_keep_their_saved_order(self):
         captures = [self.capture(f'reel/R{n}/', f'2026-11-{n + 1:02d}T00:00:00Z') for n in range(3)]
@@ -1368,6 +1435,18 @@ class SlideCommandTests(unittest.TestCase):
         manifest = self.prepare()
         self.assertEqual([(row['source_id'], row['reason']) for row in manifest['waiting_slides']],
                          [('instagram-Cd_2', 'slides-not-synced')])
+        self.assertEqual(manifest['messages'], [])
+
+    def test_skipped_fetch_is_not_reported_as_refused(self):
+        self.save('p/Ab_1/')
+        self.videos['Ab_1'] = NOT_VIDEO
+        folder = self.screenshots('Ab_1')
+        # One save cannot use up a run's two refusals, so the skip itself is supplied here.
+        with patch('process.InstagramSlideAdapter.fetch', return_value=SKIPPED):
+            manifest = self.prepare()
+        self.assertEqual([(row['reason'], row['folder']) for row in manifest['waiting_slides']],
+                         [('carousel-fetch-skipped', str(folder))])
+        self.assertEqual(manifest['summary']['waiting_reasons'], {'carousel-fetch-skipped': 1})
         self.assertEqual(manifest['messages'], [])
 
     def test_waiting_slides_are_dated_and_ordered(self):

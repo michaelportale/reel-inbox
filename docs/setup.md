@@ -153,6 +153,7 @@ Not supported:
 | Reason | Meaning | Closes the save? |
 |---|---|---|
 | `carousel-fetch-unavailable` | Instagram refused the fetch or gave an answer the tool could not read | Never |
+| `carousel-fetch-skipped` | Two other posts were refused earlier in the run, so this one was not asked for | Never |
 | `post-unavailable` | The post is gone or needs a login | After three separate runs |
 | `carousel-not-readable` | Over a slide or size limit, or every slide is a video | After three separate runs |
 | `slides-not-synced` | A screenshot is not fully on the Mac, or changed while being read | Never |
@@ -160,7 +161,7 @@ Not supported:
 
 The three runs do not need the same reason or need to be in a row. The save then closes as `blocked: retrieval-failed`. Timeouts, rate limits, lost network and local setup errors do not count. A save whose folder holds images is not closed by this rule.
 
-A refused carousel does not stop the run, so reels continue. After two different posts are refused in one run, that run makes no more slide fetches. A rate limit or lost network still stops the whole batch.
+A refused carousel does not stop the run, so reels continue. After two different posts are refused in one run, that run makes no more slide fetches. The saves it passes over wait as `carousel-fetch-skipped` and go ahead of the refused ones in the next run. A skipped `/p/` link still tries yt-dlp once. A skip creates no screenshot folder. A rate limit or lost network still stops the whole batch.
 
 ### Use screenshots after a save has closed
 
