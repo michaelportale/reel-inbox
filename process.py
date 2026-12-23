@@ -1091,9 +1091,16 @@ def reconcile_notes(notes_dir: Path, cache: dict, *, prior_index: list[dict] | N
     return result
 
 
+# The note template: each heading and the bundle field that fills it, in the order they are written.
+NOTE_SECTIONS = {'Claim': 'claim', 'Verdict and why': 'verdict', 'Artifacts and evidence': 'artifacts',
+                 'Next action': 'next_action', 'Human notes': 'human_notes'}
+
+
 def human_sections(body: str) -> dict:
     sections = {}
-    headings = list(re.finditer(r'^## (.+)\s*$', body, re.MULTILINE))
+    # The owner may write headings of their own, so only the template's headings end a section.
+    headings = [match for match in re.finditer(r'^## (.+)\s*$', body, re.MULTILINE)
+                if match[1].strip() in NOTE_SECTIONS]
     for index, match in enumerate(headings):
         if match[1].strip() in {'Next action', 'Human notes'}:
             if match[1].strip() in sections:
@@ -2138,9 +2145,7 @@ def render_note(metadata: dict, title: str, sections: dict, previous: str | None
         raise InputError('Note title must be one line.')
     body = '# ' + title + '\n\n'
     protected = human_sections(parse_note(previous)['body']) if previous else {}
-    for heading, key in [('Claim', 'claim'), ('Verdict and why', 'verdict'),
-                         ('Artifacts and evidence', 'artifacts'), ('Next action', 'next_action'),
-                         ('Human notes', 'human_notes')]:
+    for heading, key in NOTE_SECTIONS.items():
         body += protected.get(heading, f'## {heading}\n\n{sections.get(key, "")}\n\n')
     return '---\n' + yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True) + '---\n' + body
 

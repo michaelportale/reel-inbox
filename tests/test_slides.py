@@ -1509,6 +1509,39 @@ class SlideCommandTests(unittest.TestCase):
         self.assertIn('My decision.', human['Human notes'])
         self.assertEqual(p.human_sections(note['body']), human)
 
+    def test_republish_keeps_text_under_the_owners_own_headings(self):
+        self.save('p/Ab_1/')
+        self.screenshots('Ab_1', 1)
+        self.assertEqual(self.publish(*self.prepare()['pending_notes'])[0], 0)
+        path = self.notes / 'instagram-Ab_1.md'
+        text = path.read_text()
+        start = text.index('## Next action')
+        owned = ('## Next action\n\nTry it.\n\n## Steps\n1. First.\n\n### Detail\nMore.\n\n'
+                 '## Human notes\nFirst thoughts.\n\n```\n## Role\nCopied prompt.\n```\n\nAfter the prompt.\n\n'
+                 '## My follow-up\nSecond thoughts.  \n\n\nLast line without a newline')
+        path.write_text(text[:start] + owned)
+        for number in (2, 3):  # A second republish must not wear the text down either.
+            self.screenshots('Ab_1', number)
+            pending, = self.prepare('--reopen', 'instagram-Ab_1')['pending_notes']
+            self.assertEqual(self.publish(pending)[::2], (0, ''))
+            after = path.read_text()
+            self.assertIn(pending['preparation_run_id'], after)
+            self.assertEqual(after[after.index('## Next action'):], owned)
+
+    def test_write_gate_sees_text_under_the_owners_own_headings(self):
+        self.save('p/Ab_1/')
+        self.screenshots('Ab_1', 1)
+        self.assertEqual(self.publish(*self.prepare()['pending_notes'])[0], 0)
+        path = self.notes / 'instagram-Ab_1.md'
+        plain = path.read_text()
+        for heading in ('## Next action\n', '## Human notes\n'):
+            with self.subTest(heading):
+                owned = plain.replace(heading, heading + 'Mine.\n\n## My heading\nMore of mine.\n')
+                path.write_text(owned)
+                with self.assertRaises(p.ConflictError):
+                    p.safe_write_note(path, owned.replace('More of mine.\n', ''), owned)
+                self.assertEqual(path.read_text(), owned)
+
     def test_preview_creates_no_slides_folder(self):
         self.save('p/Ab_1/')
         self.notes.mkdir()
