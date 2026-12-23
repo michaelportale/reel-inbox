@@ -729,6 +729,17 @@ BARE_DOMAIN = re.compile(
     re.I | re.ASCII)
 
 
+def frame_position(frame: dict) -> dict:
+    """Where an image sits in its source: a video time or a carousel slide, never both."""
+    if ('seconds' in frame) != ('slide' in frame):
+        if 'slide' in frame:
+            if type(frame['slide']) is int and 1 <= frame['slide'] <= 20:
+                return {'slide': frame['slide']}
+        elif type(frame['seconds']) in (float, int) and 0 <= frame['seconds'] < math.inf:
+            return {'seconds': frame['seconds']}
+    raise ValueError('invalid frame position')
+
+
 def visual_candidates(caption: str, transcript: dict, frames: list[dict]) -> list[dict]:
     """Normalized leads into the raw evidence. Reserve room for each channel."""
     leads = {}
@@ -777,7 +788,7 @@ def visual_candidates(caption: str, transcript: dict, frames: list[dict]) -> lis
         collect(transcript.get('text'), {'source': 'transcript'})
     for frame in frames:
         for line_number, line in enumerate(frame['lines'], 1):
-            collect(line['text'], {'source': 'ocr', 'seconds': frame['seconds'], 'line': line_number})
+            collect(line['text'], {'source': 'ocr', **frame_position(frame), 'line': line_number})
     return [{'kind': kind, 'value': value, 'evidence': evidence} for (kind, value), evidence in leads.items()]
 
 
@@ -1204,6 +1215,12 @@ def prepare_visual_text(media: Path, directory: Path, duration: float, deadline:
         frames.append({'seconds': actual, 'path': str(frame)})
     if not frames:
         raise InputError('No time-aligned video frame could be decoded.')
+    return frames, read_frames(frames, directory, deadline, caption, transcript, helper, gaps)
+
+
+def read_frames(frames: list[dict], directory: Path, deadline: float, caption: str, transcript: dict,
+                helper: Path, gaps: list[str]) -> Path:
+    """OCR the prepared images and write the report that binds each one to its position."""
     try:
         worker = bounded_run([str(helper), *[frame['path'] for frame in frames]], timeout=180,
                              directory=directory, deadline=deadline)
@@ -1215,7 +1232,7 @@ def prepare_visual_text(media: Path, directory: Path, duration: float, deadline:
     for item, frame in zip(report['frames'], frames):
         with Path(frame['path']).open('rb') as stream:
             item['image_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
-        item['seconds'] = frame['seconds']
+        item.update(frame_position(frame))
         if not item['lines'] and not item.get('error'):
             item['gap'] = 'No English text recognized.'
     report['gaps'] = gaps
@@ -1227,7 +1244,7 @@ def prepare_visual_text(media: Path, directory: Path, duration: float, deadline:
     check_source_budget(directory, deadline=deadline)
     if all(item.get('error') for item in report['frames']):
         raise VisionSetupError('Vision could not read any extracted frame; see docs/setup.md.')
-    return frames, path
+    return path
 
 
 def verify_visual_evidence(assets: dict, sid: str, work: Path, deadline: float | None = None) -> None:
@@ -1248,11 +1265,16 @@ def verify_visual_evidence(assets: dict, sid: str, work: Path, deadline: float |
         if hashlib.sha256(raw).hexdigest() != assets.get('ocr_sha256'):
             raise ValueError('OCR report changed')
         report = checked_ocr_report(raw.decode('utf-8'), frames)
-        for frame, item in zip(frames, report['frames']):
+        positions = [frame_position(frame) for frame in frames]
+        if any('slide' in position for position in positions):
+            # Order is part of a carousel's meaning, so a shuffled or mixed receipt is not evidence.
+            slides = [position.get('slide') for position in positions]
+            if None in slides or any(a >= b for a, b in zip(slides, slides[1:])):
+                raise ValueError('unverified slide order')
+        for frame, position, item in zip(frames, positions, report['frames']):
             image = Path(frame['path'])
             if (image.resolve() != image or image.parent != ocr.parent or not image.is_file()
-                    or type(frame['seconds']) not in (float, int) or not math.isfinite(frame['seconds'])
-                    or frame['seconds'] < 0 or item.get('seconds') != frame['seconds']):
+                    or frame_position(item) != position):
                 raise ValueError('unverified OCR frame')
             with image.open('rb') as stream:
                 if hashlib.file_digest(stream, 'sha256').hexdigest() != item.get('image_sha256'):
