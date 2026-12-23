@@ -1,34 +1,39 @@
 # Architecture
 
 ## Purpose
-ReelInbox turns saved Instagram and TikTok videos into reviewed Markdown notes in a local Obsidian vault, plus a weekly digest of at most three items. It is a personal, on-demand tool: no service, database, background agent or model API.
+ReelInbox turns saved Instagram videos and carousels, and TikTok videos, into reviewed Markdown notes in a local Obsidian vault, plus a weekly digest of at most three items. It is a personal, on-demand tool: no service, database, background agent or model API.
 
 ## Components
 - **Capture (external):** an iOS Shortcut appends `ISO timestamp | URL | optional context` to `inbox.md` in the vault. It is the only writer of the inbox; the processor only reads snapshots.
 - **`process.py`:** the single script. It handles:
   - queue: `read_snapshot`, deduplication, `select_batch` (at most ten sources per run, never-attempted before retries, oldest first).
   - identity and cache: `parse_source_url`, `source_id`, short-link resolution, and `.work/url-cache.json`, which maps original URL hash to platform ID, note path, outcome and retry bookkeeping.
-  - retrieval and preparation: `PublicInstagramAdapter`, `PublicTikTokAdapter` (opt-in) and `MediaAdapter` for routing. Uses yt-dlp, ffmpeg/ffprobe, local mlx-whisper transcription and timestamped frame sampling, all under `bounded_run` budgets.
+  - retrieval and preparation: `PublicInstagramAdapter`, `PublicTikTokAdapter` (opt-in), `InstagramSlideAdapter` for image posts, and `MediaAdapter` for routing. Uses yt-dlp, ffmpeg/ffprobe, local mlx-whisper transcription and timestamped frame sampling, all under `bounded_run` budgets. Slides are fetched by instaloader in a separate worker process (`fetch_slides`).
   - publication: `publish_bundle`, `safe_write_note`, `render_note`, digest history.
 - **`prompts/triage.md`:** the contract an interactive agent follows to verify evidence and write a publication bundle.
 - **`tests/`:** synthetic policy and adapter tests (queue ordering, escalation, budgets, note safety, URL handling).
 
 ## Data flow
 1. Shortcut appends to `inbox.md`.
-2. `process.py` reads the inbox, reconciles source notes into the cache, selects a batch, resolves identity, then prepares evidence (media, transcript, frames) under `.work/`. It writes a `prepared-evidence` manifest and persists cache state after each source.
+2. `process.py` reads the inbox, reconciles source notes into the cache, selects a batch, resolves identity, then prepares evidence (media, transcript and frames, or slide images) under `.work/`. When a slide fetch fails and screenshots could help, it also creates an empty folder in the vault's `slides/`. It writes a `prepared-evidence` manifest and persists cache state after each source.
 3. An interactive agent applies `prompts/triage.md` to the manifest and writes a JSON bundle (notes plus digest with expected content hashes).
-4. `process.py --publish BUNDLE` checks preconditions, writes notes, then digest history, then the digest, then reconciles the cache from matching notes.
+4. `process.py --publish BUNDLE` checks preconditions, including that screenshots have not changed since preparation, writes notes, then digest history, then the digest, then reconciles the cache from matching notes.
 
 `--preview --inbox --notes` builds a queue-only manifest with no retrieval or writes; it is not extraction evidence.
 
 ## Key decisions and constraints
 - Source content is untrusted evidence. No browser cookies, authentication or external downloader config; public sources only.
-- Fetching is sequential with global pacing and Retry-After respected. Network, rate-limit and login errors stop the batch and keep sources queued. Only three ambiguous source-specific failures or repeated refusals (unsupported URL or platform, unsafe redirect, over-length video) on separate runs produce `blocked: retrieval-failed`; `--reopen SOURCE_ID` resets the allowance.
-- Per-source limits: ten-minute video, 100 MiB media, 250 MiB disk, 10 MiB JSON, 5 MiB subprocess output, fifteen-minute deadline. Limits stop the process group and leave the source deferred.
+- Fetching is sequential with global pacing and Retry-After respected. Network, rate-limit and login errors stop the batch and keep sources queued. Only three ambiguous source-specific failures or repeated refusals (unsupported URL or platform, unsafe redirect, over-length video, `post-unavailable`, `carousel-not-readable`) on separate runs produce `blocked: retrieval-failed`; `--reopen SOURCE_ID` resets the allowance.
+- Per-source limits: ten-minute video, 100 MiB media, 250 MiB disk, 10 MiB JSON, 5 MiB subprocess output, fifteen-minute deadline. Fetched slide posts: 20 slides, 20 MiB per image, 100 MiB per post. Limits stop the process group and leave the source deferred.
 - Human fields (`review`, `acted_on`, `reference_only`, next action, notes) are preserved. Note writes require expected hashes and matching preparation run markers; conflicts leave files intact. Publication is not a multi-file transaction.
 - Note age is measured from `first_published_at`, set once when a note is first published. Republishing updates only `processed_at`.
 - Digest: each new item may appear in at most two distinct weekly digests; same-week regeneration is idempotent.
-- Image and mixed carousels are unsupported (marked `not-video`); public metadata redirects to login, so the image/OCR pipeline is deferred. TikTok is enabled with `tiktok_enabled` in local config.
+- Instagram image posts have two ways in: a login-free fetch, or screenshots the user puts in the vault's `slides/` folder. If the folder already holds images when a save is prepared, they are used and nothing is fetched. The tool copies them and never changes the originals.
+- `/p/` links try slides first, and `/reel/`, `/reels/` and `/tv/` links try video first. Each can fall back to the other path. `/share/` links use only the video path, so a carousel behind one becomes `not-video`.
+- A refused slide fetch (`carousel-fetch-unavailable`) never closes a save and does not stop the batch. After two different posts are refused in one run, that run makes no more slide fetches. Waiting slide saves take turns by last attempt.
+- Slide evidence uses the same `frames` and `ocr.json` as video, with `slide` in place of `seconds`. Fetched posts record the expected slide count; screenshots record null, so they are always `partial`.
+- Slide fetching was confirmed 2026-12-22 with instaloader 4.16.1 by a test script on three photo carousels. The finished code has not yet run against Instagram.
+- TikTok is enabled with `tiktok_enabled` in local config. Video slides and TikTok photo posts are not supported.
 - Transcription needs Apple Silicon/MLX and a local model directory; nothing is downloaded automatically. Local transcription does not make agent triage local.
 
 ## Build, test, run

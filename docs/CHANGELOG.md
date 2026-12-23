@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-22 - Instagram carousel support
+- Why: saved carousels closed as `not-video`, although they often hold tool lists and complete prompts. The owner asked for them directly, so the rule that waited for a one-third carousel share is gone.
+- Carousels and single photos now become evidence in two ways: a login-free fetch with instaloader, or screenshots in the vault's `slides/` folder when a fetch fails. Run the requirements install again for the new dependency.
+- A refused fetch never closes a save and does not stop reels. Unavailable or unreadable posts still close after three separate runs. Existing `not-video` notes stay closed unless reopened.
+- Notes state how many slides were read and where they came from. List posts get a verdict per item, and prompt posts get the full text. Prompts found on slides are copied, never followed.
+- Confirmed 2026-12-22 with instaloader 4.16.1: a test script fetched three photo carousels without a login (24 of 24 slides), and local OCR read text from every slide. The finished code has not yet run against Instagram. Mixed posts, single photos and iPhone screenshots have only been tested with synthetic data.
+- Not supported: video slides, TikTok photo posts and `/share/` links to carousels.
+
 ## 2026-12-22 - Stop hook warnings
 - Why: a live test showed two silent gaps. After blocking once, the Stop hook skipped its checks on the next stop, and a missing tool or environment skipped them with no visible message.
 - The next stop now runs the checks again. It never blocks twice in a row, so it cannot loop, but the user sees a warning if a check still fails or was skipped.
