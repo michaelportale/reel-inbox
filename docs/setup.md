@@ -114,7 +114,7 @@ yt-dlp still handles videos. `/p/` links try the slide fetch first, then yt-dlp 
 
 ### Add screenshots from an iPhone
 
-When a fetch fails and screenshots could help, the tool creates an empty folder named `slides/<saved date> <post ID>/` in the vault. The run output lists it under `waiting_slides`. Rate limits, lost network and local setup errors do not create a folder.
+When a fetch fails and screenshots could help, the tool creates an empty folder named `slides/<saved date> <post ID>/` in the vault. The run output lists it under `waiting_slides`. If the slide fetch itself fails because of a rate limit, lost network or a local setup error, no folder is created. If Instagram refuses the slide fetch and yt-dlp then fails that way, the folder is still created.
 
 1. Take a screenshot of each slide, in order.
 2. In Photos, select the screenshots, tap Share, then Save to Files.
@@ -146,7 +146,7 @@ Not supported:
 
 - Video slides. In a mixed carousel they are listed as gaps, and the note is `partial`. A carousel with only video slides is not read.
 - TikTok photo posts.
-- Instagram `/share/` links to carousels. They close as `blocked: not-video` when yt-dlp finds no video. Save the `/p/` link instead.
+- Instagram `/share/` links to carousels. They close as `blocked: not-video` when yt-dlp finds no video. Save the `/p/` link from the start. If a share save has already closed, saving the `/p/` link works only if the closed save is listed under a `url-` ID. If it closed as `instagram-POST_ID`, the `/p/` link joins that closed save, and `--reopen` tries the share link again. It cannot be recovered this way today.
 
 ### What closes a save
 
