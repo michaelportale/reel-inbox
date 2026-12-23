@@ -41,6 +41,9 @@ SLIDE_LIMIT = 20
 SLIDE_PAGE_BYTES = 5 * 1024**2
 SLIDE_BYTES = 20 * 1024**2
 SLIDE_POST_BYTES = 100 * 1024**2
+# What the fetch worker may report besides a fetched or video post.
+SLIDE_FAILURES = {'rate-limit', 'network', 'timeout', 'post-unavailable', 'carousel-fetch-unavailable',
+                  'carousel-not-readable', 'identity-conflict'}
 
 
 class InputError(ValueError):
@@ -1655,6 +1658,139 @@ class PublicTikTokAdapter(PublicInstagramAdapter):
 
     def command(self) -> list[str]:
         return super().command() + ['--use-extractors', 'TikTok']
+
+
+def fetched_frames(data: dict, directory: Path) -> tuple[list[dict], list[int], int]:
+    """Turn the worker's slide list into image frames and video numbers, trusting none of it."""
+    expected, rows = data['expected'], data['slides']
+    if type(expected) is not int or not 1 <= expected <= SLIDE_LIMIT or not isinstance(data['caption'], str):
+        raise ValueError('invalid post')
+    if (any(type(row['slide']) is not int for row in rows)
+            or sorted(row['slide'] for row in rows) != list(range(1, expected + 1))):
+        raise ValueError('slides are missing or repeated')
+    frames, videos = [], []
+    for row in sorted(rows, key=lambda row: row['slide']):
+        number = row['slide']
+        if row['kind'] == 'video':
+            videos.append(number)
+            continue
+        # The exact name keeps the path directly inside this run's directory.
+        if row['kind'] != 'image' or not re.fullmatch(rf'slide-{number:02d}\.(?:jpg|png|webp|heic)', row['file']):
+            raise ValueError('unexpected slide')
+        path = directory / row['file']
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError('slide file unavailable')
+        frames.append({'slide': number, 'path': str(path)})
+    if not frames:
+        raise ValueError('no slide images')
+    return frames, videos, expected
+
+
+class InstagramSlideAdapter:
+    """Image posts: a login-free worker downloads the slides, then local OCR reads them."""
+    def __init__(self, work: Path, run_id: str, slides_root: Path | None):
+        self.work, self.run_id, self.slides_root = work.resolve(), run_id, slides_root
+        self.last_request = 0.0
+        self.deadline = None
+        self.refused: set[str] = set()
+
+    def _helper(self) -> Path | None:
+        helper = self.work / 'bin' / 'vision-ocr'
+        usable = helper.resolve() == helper and helper.is_file() and os.access(helper, os.X_OK)
+        return helper if usable else None
+
+    def fetch(self, capture: dict) -> dict:
+        if self.deadline is None:
+            self.deadline = time.monotonic() + 900
+        sid = capture['source_id']
+        if not re.fullmatch(r'instagram-[A-Za-z0-9_-]+', sid):
+            return {'kind': 'identity-conflict'}
+        receipt = self.work / 'assets' / sid / 'prepared.json'
+        if receipt.resolve() != receipt:
+            return {'kind': 'local-assets-unavailable'}
+        # Two refused posts in one run mean Instagram is refusing us, so stop asking.
+        if len(self.refused) >= 2:
+            return {'kind': 'carousel-fetch-unavailable'}
+        if self._helper() is None:
+            return {'kind': 'local-ocr-setup-error'}
+        code = sid.removeprefix('instagram-')
+        # The video path may already have made <run_id>, and a retry must not see a failed fetch's files.
+        directory = receipt.parent / f'{self.run_id}-slides'
+        try:
+            directory.mkdir(parents=True, exist_ok=False)
+            time.sleep(max(0, 3 - (time.monotonic() - self.last_request)))
+            try:
+                worker = bounded_run([sys.executable, str(Path(__file__).resolve()), f'--fetch-slides={code}',
+                                      '--output', str(directory)], text=True, timeout=300,
+                                     directory=directory, deadline=self.deadline)
+            finally:
+                self.last_request = time.monotonic()
+        except BudgetExceeded as exc:
+            return {'kind': 'timeout' if exc.kind == 'source-time-limit' else 'carousel-not-readable'}
+        except subprocess.TimeoutExpired:
+            return {'kind': 'timeout'}
+        except OSError:
+            return {'kind': 'local-preparation-error'}
+        try:
+            data = None if worker.returncode else json.loads(worker.stdout)
+            outcome = data['outcome']
+        except (ValueError, KeyError, TypeError, RecursionError):
+            outcome = None
+        if outcome == 'video':
+            return {'kind': 'video'}
+        if isinstance(outcome, str) and outcome in SLIDE_FAILURES:
+            if outcome == 'carousel-fetch-unavailable':
+                self.refused.add(sid)
+            return {'kind': outcome}
+        # A crash or an unknown answer is our fault, not a refusal by Instagram.
+        if outcome != 'fetched':
+            return {'kind': 'local-fetch-setup-error'}
+        if data.get('shortcode') != code:
+            return {'kind': 'identity-conflict'}
+        try:
+            frames, videos, expected = fetched_frames(data, directory)
+        except (OSError, ValueError, KeyError, TypeError):
+            return {'kind': 'local-preparation-error'}
+        return self.finish(sid, directory, frames, caption=data['caption'], expected=expected, source='fetched',
+                           media_kind='mixed' if videos else 'image' if expected == 1 else 'carousel',
+                           gaps=[f'Slide {n} is a video and was not read.' for n in videos], extra={})
+
+    def finish(self, sid: str, directory: Path, frames: list[dict], *, caption: str, expected: int | None,
+               source: str, media_kind: str, gaps: list[str], extra: dict) -> dict:
+        """OCR the slide images and write the receipt that lets an interrupted triage resume."""
+        if self.deadline is None:
+            self.deadline = time.monotonic() + 900
+        helper = self._helper()
+        if helper is None:
+            return {'kind': 'local-ocr-setup-error'}
+        receipt = self.work / 'assets' / sid / 'prepared.json'
+        try:
+            ocr = read_frames(frames, directory, self.deadline, caption, {}, helper, list(gaps))
+            raw = ocr.read_bytes()
+            unread = [frame['slide'] for frame, item in zip(frames, json.loads(raw)['frames']) if item.get('error')]
+            slides_read = len(frames) - len(unread)
+            result = {'source_id': sid,
+                      # Screenshots have no expected total, so nothing shows that none are missing.
+                      'kind': 'ready' if source == 'fetched' and slides_read == expected else 'partial',
+                      'platform': 'instagram', 'media_kind': media_kind,
+                      'media_kind_evidence': {'origin': 'metadata', 'observed_at': datetime.now(timezone.utc).isoformat()},
+                      'assets': {'frames': frames, 'ocr': str(ocr), 'ocr_sha256': hashlib.sha256(raw).hexdigest(),
+                                 'caption': caption, 'slides_expected': expected, 'slides_read': slides_read,
+                                 'slide_source': source,
+                                 'gaps': ['No transcript: this is an image post.', *gaps,
+                                          *(f'Slide {n} could not be read.' for n in unread)],
+                                 **extra}}
+            check_source_budget(directory, deadline=self.deadline)
+            atomic_write(receipt, json.dumps(result, indent=2))
+            return result
+        except VisionSetupError:
+            return {'kind': 'local-ocr-setup-error'}
+        except BudgetExceeded as exc:
+            return {'kind': exc.kind}
+        except subprocess.TimeoutExpired:
+            return {'kind': 'timeout'}
+        except (OSError, ValueError, KeyError, TypeError):
+            return {'kind': 'local-preparation-error'}
 
 
 class MediaAdapter:

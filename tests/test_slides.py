@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -12,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import process as p
-from tests.test_visual_text import fixture_visual_command
+from tests.test_visual_text import fixture_visual_command, install_stub_vision
 
 
 class SlideEvidenceTests(unittest.TestCase):
@@ -390,6 +391,227 @@ class FetchWorkerTests(unittest.TestCase):
                 p.main(['--fetch-slides=', '--preview', *output])
             self.assertEqual(raised.exception.code, 2)
         fetch.assert_not_called()
+
+
+def slides(total, videos=()):
+    return [{'slide': n, 'kind': 'video'} if n in videos else
+            {'slide': n, 'kind': 'image', 'file': f'slide-{n:02d}.jpg'} for n in range(1, total + 1)]
+
+
+class SlidePreparationTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.work = Path(scratch.name).resolve()
+        install_stub_vision(self.work)
+        self.adapter = p.InstagramSlideAdapter(self.work, 'run', None)
+        sleeper = patch('process.time.sleep')
+        self.sleep = sleeper.start()
+        self.addCleanup(sleeper.stop)
+        self.fetches = []
+        self.unread = set()
+
+    def worker(self, result, files=None):
+        """A stand-in for both subprocesses: the fetch worker, then the OCR helper."""
+        def run(cmd, **kwargs):
+            if Path(cmd[0]).name == 'vision-ocr':
+                done = fixture_visual_command(cmd)
+                report = json.loads(done.stdout)
+                for row in report['frames']:
+                    if row['image'] in self.unread:
+                        row['error'] = 'unreadable'
+                done.stdout = json.dumps(report)
+                return done
+            self.fetches.append((cmd, kwargs))
+            if isinstance(result, BaseException):
+                raise result
+            directory = Path(cmd[cmd.index('--output') + 1])
+            names = files
+            if names is None:
+                rows = (result.get('slides') or []) if isinstance(result, dict) else []
+                names = [row['file'] for row in rows if isinstance(row, dict) and isinstance(row.get('file'), str)]
+            for name in names:
+                (directory / name).write_bytes(JPEG + name.encode())
+            if isinstance(result, subprocess.CompletedProcess):
+                return result
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(result), '')
+        return patch('process.bounded_run', side_effect=run)
+
+    def fetched(self, total, videos=(), *, code='Ab_1', caption='A caption'):
+        return {'outcome': 'fetched', 'shortcode': code, 'caption': caption, 'expected': total,
+                'slides': slides(total, videos)}
+
+    def fetch(self, result, code='Ab_1', files=None):
+        with self.worker(result, files):
+            return self.adapter.fetch({'source_id': f'instagram-{code}'})
+
+    def receipt(self, code='Ab_1'):
+        return self.work / 'assets' / f'instagram-{code}' / 'prepared.json'
+
+    def test_complete_carousel_is_ready(self):
+        result = self.fetch(self.fetched(8, caption='See github.com/example/tool'))
+        self.assertEqual((result['kind'], result['media_kind'], result['platform']),
+                         ('ready', 'carousel', 'instagram'))
+        self.assertEqual(result['media_kind_evidence']['origin'], 'metadata')
+        assets = result['assets']
+        self.assertEqual([frame['slide'] for frame in assets['frames']], list(range(1, 9)))
+        self.assertEqual((assets['slides_expected'], assets['slides_read'], assets['slide_source']), (8, 8, 'fetched'))
+        self.assertEqual(assets['gaps'], ['No transcript: this is an image post.'])
+        self.assertEqual(assets['caption'], 'See github.com/example/tool')
+        self.assertEqual(Path(assets['ocr']).parent, self.receipt().parent / 'run-slides')
+        report = json.loads(Path(assets['ocr']).read_text())
+        self.assertIn('github_repo', [c['kind'] for c in report['candidates']])
+        video = p.PublicInstagramAdapter(self.work, self.work, 'later')
+        self.assertEqual(video._receipt(self.receipt(), 'instagram-Ab_1'), result)
+
+    def test_slides_without_text_are_still_ready(self):
+        result = self.fetch(self.fetched(2))
+        report = json.loads(Path(result['assets']['ocr']).read_text())
+        self.assertEqual([row['lines'] for row in report['frames']], [[], []])
+        self.assertEqual(result['kind'], 'ready')
+
+    def test_video_slide_or_unreadable_slide_is_partial(self):
+        result = self.fetch(self.fetched(8, videos=(3,)))
+        assets = result['assets']
+        self.assertEqual((result['kind'], result['media_kind'], assets['slides_read'], assets['slides_expected']),
+                         ('partial', 'mixed', 7, 8))
+        self.assertIn('Slide 3 is a video and was not read.', assets['gaps'])
+        self.unread = {'slide-02.jpg'}
+        result = self.fetch(self.fetched(3, code='B'), code='B')
+        self.assertEqual((result['kind'], result['media_kind'], result['assets']['slides_read']),
+                         ('partial', 'carousel', 2))
+        self.assertEqual(result['assets']['gaps'],
+                         ['No transcript: this is an image post.', 'Slide 2 could not be read.'])
+
+    def test_single_photo_is_an_image(self):
+        result = self.fetch(self.fetched(1))
+        self.assertEqual((result['kind'], result['media_kind']), ('ready', 'image'))
+
+    def test_screenshots_are_always_partial(self):
+        directory = self.work / 'assets' / 'instagram-Ab_1' / 'shots'
+        directory.mkdir(parents=True)
+        image = directory / 'slide-01.jpg'
+        image.write_bytes(JPEG)
+        with self.worker({}):
+            result = self.adapter.finish('instagram-Ab_1', directory, [{'slide': 1, 'path': str(image)}],
+                                         caption='', expected=1, source='screenshots', media_kind='carousel',
+                                         gaps=['A given gap.'], extra={'screenshot_sha256': ['x']})
+        self.assertEqual(result['kind'], 'partial')
+        self.assertEqual(result['assets']['screenshot_sha256'], ['x'])
+        self.assertIn('A given gap.', result['assets']['gaps'])
+
+    def test_video_post_is_handed_back(self):
+        self.assertEqual(self.fetch({'outcome': 'video'}), {'kind': 'video'})
+        self.assertFalse(self.receipt().exists())
+
+    def test_worker_gets_the_code_as_one_argument_after_the_gap(self):
+        self.adapter.last_request = time.monotonic()
+        self.fetch({'outcome': 'video'}, code='-Ab_1')
+        (cmd, kwargs), = self.fetches
+        self.assertIn('--fetch-slides=-Ab_1', cmd)
+        self.assertEqual(kwargs['timeout'], 300)
+        self.assertEqual(kwargs['deadline'], self.adapter.deadline)
+        self.assertTrue(2 < self.sleep.call_args_list[0].args[0] <= 3)
+        self.assertGreaterEqual(time.monotonic(), self.adapter.last_request)
+
+    def test_unsafe_source_identity_runs_nothing(self):
+        for sid in ('instagram-../x', 'instagram-', 'tiktok-1', 'instagram-a\n'):
+            with self.subTest(sid=sid), self.worker({}):
+                self.assertEqual(self.adapter.fetch({'source_id': sid}), {'kind': 'identity-conflict'})
+        self.assertEqual(self.fetches, [])
+
+    def test_failed_fetch_writes_no_receipt(self):
+        saved = ['slide-01.jpg', 'slide-02.jpg']
+        for outcome in ('rate-limit', 'post-unavailable', 'carousel-not-readable', 'timeout', 'network',
+                        'identity-conflict', 'carousel-fetch-unavailable'):
+            with self.subTest(outcome):
+                self.adapter = p.InstagramSlideAdapter(self.work, f'run-{outcome}', None)
+                self.assertEqual(self.fetch({'outcome': outcome}, files=saved), {'kind': outcome})
+                self.assertFalse(self.receipt().exists())
+        # A retry starts in its own directory, so the leftover slides are never picked up.
+        self.adapter = p.InstagramSlideAdapter(self.work, 'retry', None)
+        result = self.fetch(self.fetched(1))
+        self.assertEqual([Path(f['path']).parent.name for f in result['assets']['frames']], ['retry-slides'])
+
+    def test_broken_worker_is_a_setup_error(self):
+        broken = subprocess.CompletedProcess([], 1, json.dumps({'outcome': 'carousel-fetch-unavailable'}), 'boom')
+        garbage = [subprocess.CompletedProcess([], 0, text, '') for text in ('', 'noise', '[' * 100000)]
+        for index, result in enumerate([broken, *garbage, [], {}, {'outcome': 'new'}, {'outcome': ['video']}]):
+            with self.subTest(index=index):
+                self.adapter.run_id = f'run-{index}'
+                self.assertEqual(self.fetch(result), {'kind': 'local-fetch-setup-error'})
+        self.assertEqual(self.adapter.refused, set())
+
+    def test_worker_limits_and_timeouts(self):
+        for index, (error, kind) in enumerate((
+                (p.BudgetExceeded('source-time-limit'), 'timeout'),
+                (p.BudgetExceeded('source-disk-limit'), 'carousel-not-readable'),
+                (p.BudgetExceeded('metadata-output-limit'), 'carousel-not-readable'),
+                (subprocess.TimeoutExpired('worker', 300), 'timeout'),
+                (OSError('no spawn'), 'local-preparation-error'))):
+            with self.subTest(index=index):
+                self.adapter.run_id = f'run-{index}'
+                self.assertEqual(self.fetch(error), {'kind': kind})
+
+    def test_worker_output_is_not_trusted(self):
+        self.assertEqual(self.fetch(self.fetched(1, code='other')), {'kind': 'identity-conflict'})
+        good = self.fetched(2)
+        first, second = good['slides']
+        outside = self.work / 'slide-02.jpg'
+        outside.write_bytes(JPEG)
+        cases = [
+            {'slides': [first, {**second, 'file': '../slide-02.jpg'}]},
+            {'slides': [first, {**second, 'file': str(outside)}]},
+            {'slides': [first, {**second, 'file': 'slide-01.jpg'}]},
+            {'slides': [first, {**second, 'file': 'slide-02.mp4'}]},
+            {'slides': [first, {**second, 'file': 'slide-02.jpg\n'}]},
+            {'slides': [first, {**second, 'file': 7}]},
+            {'slides': [first, {**second, 'kind': 'audio'}]},
+            {'slides': [first, {**second, 'slide': 3, 'file': 'slide-03.jpg'}]},
+            {'slides': [first, first]}, {'slides': [first]}, {'slides': [first, 'slide']}, {'slides': None},
+            {'slides': [{**first, 'slide': True}, second]},
+            {'expected': 0, 'slides': []}, {'expected': 21, 'slides': slides(21)}, {'expected': True},
+            {'expected': None}, {'caption': None},
+            {'slides': slides(2, videos=(1, 2))},
+        ]
+        for index, change in enumerate(cases):
+            with self.subTest(change=change):
+                self.adapter.run_id = f'run-{index}'
+                self.assertEqual(self.fetch({**good, **change}), {'kind': 'local-preparation-error'})
+        self.adapter.run_id = 'missing'
+        self.assertEqual(self.fetch(good, files=['slide-01.jpg']), {'kind': 'local-preparation-error'})
+
+        def link(cmd, **kwargs):
+            directory = Path(cmd[cmd.index('--output') + 1])
+            (directory / 'slide-01.jpg').write_bytes(JPEG)
+            (directory / 'slide-02.jpg').symlink_to(outside)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(good), '')
+        self.adapter.run_id = 'linked'
+        with patch('process.bounded_run', side_effect=link):
+            self.assertEqual(self.adapter.fetch({'source_id': 'instagram-Ab_1'}),
+                             {'kind': 'local-preparation-error'})
+        self.assertFalse(self.receipt().exists())
+
+    def test_two_refused_posts_stop_further_fetches(self):
+        refusal = {'outcome': 'carousel-fetch-unavailable'}
+        self.fetch({'outcome': 'post-unavailable'}, code='gone')
+        self.fetch(refusal, code='A')
+        self.assertEqual(self.fetch({'outcome': 'video'}, code='V'), {'kind': 'video'})
+        self.fetch(refusal, code='B')
+        self.assertEqual(len(self.fetches), 4)
+        self.assertEqual(self.fetch(self.fetched(1, code='C'), code='C'), {'kind': 'carousel-fetch-unavailable'})
+        self.assertEqual(len(self.fetches), 4)
+        self.assertEqual(self.adapter.refused, {'instagram-A', 'instagram-B'})
+
+    def test_missing_ocr_helper_is_found_before_fetching(self):
+        (self.work / 'bin' / 'vision-ocr').unlink()
+        self.assertEqual(self.fetch(self.fetched(1)), {'kind': 'local-ocr-setup-error'})
+        self.assertEqual(self.fetches, [])
+
+    def test_broken_ocr_helper_writes_no_receipt(self):
+        self.unread = {'slide-01.jpg'}
+        self.assertEqual(self.fetch(self.fetched(1)), {'kind': 'local-ocr-setup-error'})
+        self.assertFalse(self.receipt().exists())
 
 
 if __name__ == '__main__':
