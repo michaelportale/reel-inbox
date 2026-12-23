@@ -5,7 +5,9 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zlib
 
 import process as p
 from tests.test_visual_text import fixture_visual_command, install_stub_vision
@@ -1219,6 +1222,306 @@ class SlideRoutingTests(unittest.TestCase):
         self.assertEqual(p.select_batch([capture], cache, self.now), [])
         p.reopen_sources(cache, {'instagram-A'})
         self.assertEqual(len(p.select_batch([capture], cache, self.now)), 1)
+
+
+
+def png(shade):
+    """A valid one-pixel PNG whose bytes differ for each shade."""
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 0, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(bytes([0, shade]))) + chunk(b'IEND', b''))
+
+
+FOLDER_HELP = ('Instagram refused the slide fetch. Add screenshots to the listed folder, '
+               'or check for a newer instaloader.')
+
+
+class SlideCommandTests(unittest.TestCase):
+    """The real command against a temporary vault; only the subprocesses it starts are replaced."""
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        base = Path(scratch.name).resolve()
+        self.work, self.vault, self.model = base / 'work', base / 'vault', base / 'model'
+        for directory in (self.work, self.vault, self.model):
+            directory.mkdir()
+        install_stub_vision(self.work)
+        (self.model / 'config.json').write_text('{}')
+        (self.model / 'weights.safetensors').write_text('fixture')
+        self.config = base / 'config.json'
+        self.config.write_text(json.dumps({'vault': str(self.vault), 'model': str(self.model)}))
+        self.inbox, self.notes, self.root = self.vault / 'inbox.md', self.vault / 'notes', self.vault / 'slides'
+        self.cache = self.work / 'url-cache.json'
+        self.slides, self.videos = {}, {}
+        for patcher in (patch('process.time.sleep'), patch('process.bounded_run', side_effect=self.command)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def command(self, cmd, **kwargs):
+        done = subprocess.CompletedProcess(cmd, 0, '', '')
+        fetch = next((arg for arg in cmd if arg.startswith('--fetch-slides=')), None)
+        if fetch:
+            code = fetch.partition('=')[2]
+            answer = self.slides[code]
+            if isinstance(answer, int):
+                rows = [{'slide': n, 'kind': 'image', 'file': f'slide-{n:02d}.png'} for n in range(1, answer + 1)]
+                for row in rows:
+                    (Path(cmd[cmd.index('--output') + 1]) / row['file']).write_bytes(png(row['slide']))
+                answer = {'outcome': 'fetched', 'shortcode': code, 'caption': 'A caption', 'expected': answer,
+                          'slides': rows}
+            done.stdout = json.dumps(answer)
+        elif '--dump-single-json' in cmd:
+            done.returncode, done.stderr = 1, self.videos[p.urlsplit(cmd[-1]).path.strip('/').split('/')[-1]]
+        else:
+            self.assertEqual(Path(cmd[0]).name, 'vision-ocr')
+            done = fixture_visual_command(cmd)
+            report = json.loads(done.stdout)
+            for row in report['frames']:
+                if row['image'] == 'slide-02.png':
+                    row['lines'] = [{'text': 'Synthetic slide text', 'confidence': 0.9}]
+            done.stdout = json.dumps(report)
+        return done
+
+    def save(self, *links):
+        self.inbox.write_text(p.HEADER + '\n' + ''.join(
+            f'2026-12-{day:02d}T09:00:00-05:00 | https://www.instagram.com/{link}\n'
+            for day, link in enumerate(links, 1)))
+
+    def screenshots(self, code, *numbers):
+        folder = self.root / f'2026-12-01 {code}'
+        folder.mkdir(parents=True, exist_ok=True)
+        for number in numbers:
+            (folder / f'IMG_{number}.PNG').write_bytes(png(number))
+        return folder
+
+    def run_main(self, *extra):
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as error:
+            code = p.main(['--config', str(self.config), '--work-dir', str(self.work), *extra])
+        return code, output.getvalue(), error.getvalue()
+
+    def prepare(self, *extra):
+        code, output, error = self.run_main(*extra)
+        self.assertEqual((code, error), (0, ''))
+        return json.loads(output)
+
+    def publish(self, *pending, digest=()):
+        """Publish what an agent would write for these prepared entries."""
+        def current(path):
+            return p.url_hash(path.read_text()) if path.exists() else None
+        bundle = {'digest_expected_sha256': current(self.vault / 'digest.md'),
+                  'notes': [{'source_id': entry['source_id'], 'preparation_run_id': entry['preparation_run_id'],
+                             'expected_sha256': current(self.notes / f"{entry['source_id']}.md"),
+                             'title': 'Synthetic carousel', 'claim': 'Claim', 'verdict': 'Verdict',
+                             'artifacts': 'Slide 2', 'next_action': 'Try it.'} for entry in pending],
+                  'digest': [{'source_id': sid, 'benefit': 'Useful', 'effort': 'Ten minutes',
+                              'uncertainty': 'Untested', 'next_action': 'Try it'} for sid in digest]}
+        path = self.work / 'bundle.json'
+        path.write_text(json.dumps(bundle))
+        return self.run_main('--publish', str(path))
+
+    def entry(self, code='Ab_1'):
+        return p.entries_by_source(p.read_cache(self.cache))[f'instagram-{code}']
+
+    def files(self):
+        return {str(path): path.read_bytes() for root in (self.vault, self.work)
+                for path in root.rglob('*') if path.is_file()}
+
+    def test_carousel_goes_from_inbox_to_published_note(self):
+        self.save('p/Ab_1/')
+        self.slides['Ab_1'] = 3
+        before = self.inbox.read_bytes()
+        manifest = self.prepare()
+        pending, = manifest['pending_notes']
+        self.assertEqual((manifest['waiting_slides'], manifest['messages']), ([], []))
+        self.assertEqual([Path(frame['path']).read_bytes() for frame in pending['assets']['frames']],
+                         [png(n) for n in (1, 2, 3)])
+        report = json.loads(Path(pending['assets']['ocr']).read_text())
+        self.assertEqual([[line['text'] for line in row['lines']] for row in report['frames']],
+                         [[], ['Synthetic slide text'], []])
+        code, _, error = self.publish(pending, digest=['instagram-Ab_1'])
+        self.assertEqual((code, error), (0, ''))
+        note = p.read_note(self.notes / 'instagram-Ab_1.md')['metadata']
+        self.assertEqual((note['status'], note['media_kind']), ('ready', 'carousel'))
+        self.assertIn('Carousel or mixed posts account for 1 of 1 known media sources',
+                      (self.vault / 'digest.md').read_text())
+        self.assertEqual(self.inbox.read_bytes(), before)
+        self.assertEqual(self.prepare()['pending_notes'], [])
+        self.assertFalse(self.root.exists())
+
+    def test_refused_fetch_reports_the_folder(self):
+        self.save('p/Ab_1/', 'p/Cd_2/')
+        for code in ('Ab_1', 'Cd_2'):
+            self.slides[code], self.videos[code] = REFUSAL, NOT_VIDEO
+        manifest = self.prepare()
+        first, second = manifest['waiting_slides']
+        self.assertEqual({key: value for key, value in first.items() if key != 'days_waiting'},
+                         {'source_id': 'instagram-Ab_1', 'saved_at': '2026-12-01T09:00:00-05:00',
+                          'reason': 'carousel-fetch-unavailable', 'folder': str(self.root / '2026-12-01 Ab_1')})
+        self.assertIs(type(first['days_waiting']), int)
+        self.assertEqual(second['source_id'], 'instagram-Cd_2')
+        self.assertTrue(Path(first['folder']).is_dir())
+        self.assertEqual(manifest['messages'], [FOLDER_HELP])
+        self.assertEqual(json.loads(Path(manifest['manifest_path']).read_text()), manifest)
+        self.screenshots('Ab_1', 1)
+        (Path(second['folder']) / 'IMG_1.PNG').touch()
+        manifest = self.prepare()
+        self.assertEqual([(row['source_id'], row['reason']) for row in manifest['waiting_slides']],
+                         [('instagram-Cd_2', 'slides-not-synced')])
+        self.assertEqual(manifest['messages'], [])
+
+    def test_waiting_slides_are_dated_and_ordered(self):
+        cache, now = p.new_cache(), datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
+        saves = {'Late': ('2026-12-18T01:00:00+05:00', None), 'Early': ('2026-12-17T19:30:00Z', None),
+                 'Future': ('2026-12-21T00:00:00Z', None), 'Done': ('2026-12-01T00:00:00Z', 'partial'),
+                 'NoFolder': ('2026-12-01T00:00:00Z', None)}
+        for code, (saved_at, outcome) in saves.items():
+            entry = p.initial_entry({'source_id': f'instagram-{code}', 'saved_at': saved_at,
+                                     'original_url': f'https://www.instagram.com/p/{code}/'})
+            p.save_entry(cache, {**entry, 'outcome': outcome})
+            if code != 'NoFolder':
+                self.screenshots(code)
+        rows = p.waiting_slides(cache, self.root, now)
+        self.assertEqual([(row['source_id'], row['days_waiting'], row['reason']) for row in rows],
+                         [('instagram-Early', 2, 'never-attempted'), ('instagram-Late', 2, 'never-attempted'),
+                          ('instagram-Future', 0, 'never-attempted')])
+        self.assertEqual(p.waiting_slides(cache, self.vault / 'missing', now), [])
+
+    def test_screenshots_added_after_preparation_are_prepared_again(self):
+        self.save('p/Ab_1/')
+        self.screenshots('Ab_1', 1, 2, 3)
+        first, = self.prepare()['pending_notes']
+        self.assertEqual(len(first['assets']['frames']), 3)
+        again, = self.prepare()['pending_notes']
+        self.assertEqual(again['preparation_run_id'], first['preparation_run_id'])
+        self.screenshots('Ab_1', 4, 5)
+        second, = self.prepare()['pending_notes']
+        self.assertNotEqual(second['preparation_run_id'], first['preparation_run_id'])
+        self.assertEqual([Path(frame['path']).read_bytes() for frame in second['assets']['frames']],
+                         [png(n) for n in range(1, 6)])
+
+    def test_changed_save_that_must_wait_is_not_offered(self):
+        self.save('p/Ab_1/')
+        self.screenshots('Ab_1', 1, 2, 3)
+        self.assertEqual(len(self.prepare()['pending_notes']), 1)
+        self.screenshots('Ab_1', 4)
+        cache = p.read_cache(self.cache)
+        cache['retry_after'] = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        p.write_cache(self.cache, cache)
+        manifest = self.prepare()
+        self.assertEqual((manifest['selected'], manifest['attempts'], manifest['pending_notes']), ([], [], []))
+        self.assertEqual(manifest['summary']['pending_notes'], 0)
+        self.assertEqual([(row['source_id'], row['reason']) for row in manifest['waiting_slides']],
+                         [('instagram-Ab_1', 'never-attempted')])
+        # Once the wait is over, the save is prepared from the full folder.
+        cache = p.read_cache(self.cache)
+        cache['retry_after'] = None
+        p.write_cache(self.cache, cache)
+        pending, = self.prepare()['pending_notes']
+        self.assertEqual(len(pending['assets']['frames']), 4)
+
+    def test_what_counts_as_changed_screenshots(self):
+        self.save('p/Ab_1/')
+        folder = self.screenshots('Ab_1', 1, 2)
+        self.prepare()
+        entry = self.entry()
+
+        def changed(**fields):
+            return p.screenshots_changed({**entry, **fields}, self.root)
+
+        self.assertFalse(changed())
+        (folder / 'IMG_1.PNG').rename(folder / 'IMG_01.PNG')
+        (folder / 'notes.txt').write_text('not an image')
+        self.assertFalse(changed())
+        (folder / 'IMG_01.PNG').rename(folder / 'IMG_3.PNG')
+        self.assertTrue(changed())
+        self.assertFalse(changed(processed=True))
+        self.assertFalse(changed(outcome=None))
+        self.assertFalse(changed(assets={**entry['assets'], 'slide_source': 'fetched'}))
+        self.assertFalse(changed(assets={}))
+        (folder / 'IMG_3.PNG').rename(folder / 'IMG_1.PNG')
+        self.assertFalse(changed())
+        (folder / 'IMG_2.PNG').write_bytes(png(9))
+        self.assertTrue(changed())
+        (folder / 'IMG_2.PNG').write_bytes(png(2))
+        placeholder = folder / '.IMG_3.PNG.icloud'
+        placeholder.write_bytes(b'placeholder')
+        self.assertTrue(changed())
+        placeholder.unlink()
+        folder.chmod(0)
+        try:
+            self.assertTrue(changed())
+        finally:
+            folder.chmod(0o700)
+        real = os.fstat
+
+        def growing(descriptor):
+            info = real(descriptor)
+            return SimpleNamespace(st_size=info.st_size, st_mtime_ns=info.st_mtime_ns + 1)
+
+        with patch('process.os.fstat', side_effect=growing):
+            self.assertTrue(changed())
+        for path in folder.glob('*.PNG'):
+            path.unlink()
+        self.assertFalse(changed())
+        (folder / 'notes.txt').unlink()
+        folder.rmdir()
+        self.assertFalse(changed())
+
+    def test_publish_refuses_when_screenshots_changed(self):
+        self.save('p/Ab_1/', 'p/Cd_2/')
+        self.screenshots('Ab_1', 1, 2, 3)
+        self.screenshots('Cd_2', 1)
+        first, second = sorted(self.prepare()['pending_notes'], key=lambda entry: entry['source_id'])
+        self.screenshots('Ab_1', 4)
+        (self.work / 'bundle.json').touch()
+        before = self.files()
+        code, output, error = self.publish(second, first)
+        self.assertEqual((code, output), (2, ''))
+        self.assertEqual(error, 'Screenshots for instagram-Ab_1 changed after preparation. '
+                                'Run process.py again before publishing.\n')
+        after = self.files()
+        after[str(self.work / 'bundle.json')] = b''
+        self.assertEqual(after, before)
+        # A save outside the bundle does not hold up the others.
+        code, _, error = self.publish(second)
+        self.assertEqual((code, error), (0, ''))
+        self.assertEqual([path.name for path in self.notes.iterdir()], ['instagram-Cd_2.md'])
+        self.assertEqual(self.entry()['preparation_run_id'], first['preparation_run_id'])
+
+    def test_reopen_uses_the_folder(self):
+        self.save('p/Ab_1/')
+        self.screenshots('Ab_1', 1, 2, 3)
+        self.assertEqual(self.publish(*self.prepare()['pending_notes'])[0], 0)
+        path = self.notes / 'instagram-Ab_1.md'
+        path.write_text(path.read_text().replace('Try it.', 'My own step.')
+                        .replace('## Human notes\n', '## Human notes\nMy decision.\n'))
+        human = p.human_sections(p.read_note(path)['body'])
+        self.screenshots('Ab_1', 4, 5)
+        # A published note changes only when its owner asks.
+        self.assertEqual(self.prepare()['pending_notes'], [])
+        pending, = self.prepare('--reopen', 'instagram-Ab_1')['pending_notes']
+        self.assertEqual(len(pending['assets']['frames']), 5)
+        self.assertEqual(self.publish(pending)[::2], (0, ''))
+        note = p.read_note(path)
+        self.assertEqual(note['metadata']['preparation_run_id'], pending['preparation_run_id'])
+        self.assertIn('My own step.', human['Next action'])
+        self.assertIn('My decision.', human['Human notes'])
+        self.assertEqual(p.human_sections(note['body']), human)
+
+    def test_preview_creates_no_slides_folder(self):
+        self.save('p/Ab_1/')
+        self.notes.mkdir()
+        preview = ('--preview', '--inbox', str(self.inbox), '--notes', str(self.notes))
+        manifest = self.prepare(*preview)
+        self.assertFalse(self.root.exists())
+        self.assertFalse({'waiting_slides', 'messages'} & manifest.keys())
+        self.screenshots('Ab_1', 1)
+        self.prepare()
+        self.screenshots('Ab_1', 2)
+        # Preview only reports the queue, so a changed folder is left for the next real run.
+        self.assertEqual(len(self.prepare(*preview)['pending_notes']), 1)
+        self.assertEqual(self.entry()['outcome'], 'partial')
 
 
 if __name__ == '__main__':

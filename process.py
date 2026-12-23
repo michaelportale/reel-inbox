@@ -31,6 +31,8 @@ import signal
 
 HEADER = 'Capture log — do not edit by hand; use source notes for decisions.'
 LOGIN_MESSAGE = 'Re-login to the dedicated profile; affected links remain queued.'
+SLIDES_REFUSED_MESSAGE = ('Instagram refused the slide fetch. Add screenshots to the listed folder, '
+                          'or check for a newer instaloader.')
 TERMINAL = {'ready', 'partial', 'blocked'}
 STOP = {'network', 'rate-limit', 'login'}
 BLOCKED = {'not-video', 'removed', 'private', 'unresolved-url', 'retrieval-failed'}
@@ -1773,6 +1775,53 @@ def read_screenshot(path: Path, listed: os.stat_result) -> tuple[bytes, str] | N
     return data, extension
 
 
+def screenshots_changed(entry: dict, slides_root: Path) -> bool:
+    """Tell whether an unpublished save's screenshots differ from the ones its evidence was made from."""
+    assets = entry.get('assets') or {}
+    if (entry.get('outcome') not in TERMINAL or entry.get('processed')
+            or assets.get('slide_source') != 'screenshots'):
+        return False
+    try:
+        folder = slides_folder(slides_root, entry['source_id'])
+        if folder is None:
+            return False
+        listing = read_slides_folder(folder)
+        if listing['unsynced']:
+            return True
+        images, hashes = listing['images'], assets.get('screenshot_sha256') or []
+        # The evidence holds its own copies, so clearing the folder afterwards takes nothing away.
+        if not images:
+            return False
+        if len(images) != len(hashes):
+            return True
+        for path, expected in zip(images, hashes):
+            screenshot = read_screenshot(path, path.lstat())
+            if screenshot is None or hashlib.sha256(screenshot[0]).hexdigest() != expected:
+                return True
+        return False
+    except OSError:
+        return True  # Evidence that cannot be compared must not be published.
+
+
+def waiting_slides(cache: dict, slides_root: Path, now: datetime) -> list[dict]:
+    """List the unfinished saves whose folder the user can add screenshots to, oldest first."""
+    rows = []
+    for sid, entry in entries_by_source(cache).items():
+        if entry.get('outcome') in TERMINAL:
+            continue
+        try:
+            folder = slides_folder(slides_root, sid)
+        except OSError:
+            continue  # An unreadable folder must not cost the run its finished evidence.
+        if folder is None:
+            continue
+        rows.append({'source_id': sid, 'saved_at': entry['saved_at'],
+                     'days_waiting': max(0, (now - timestamp(entry['saved_at'])).days),
+                     'reason': entry.get('temporary_reason') or 'never-attempted',
+                     'folder': str(folder.absolute())})
+    return sorted(rows, key=lambda row: timestamp(row['saved_at']))
+
+
 class InstagramSlideAdapter:
     """Image posts: slides come from a login-free worker or the user's screenshots, then local OCR reads them."""
     def __init__(self, work: Path, run_id: str, slides_root: Path | None):
@@ -2292,6 +2341,12 @@ def main(argv: list[str] | None = None) -> int:
             week = iso_week(now.astimezone(ZoneInfo('America/New_York')))
             if args.publish:
                 bundle = json.loads(args.publish.read_text())
+                entries = entries_by_source(state)
+                for item in [*bundle.get('notes', []), *bundle.get('digest', [])]:
+                    sid = item['source_id']
+                    if screenshots_changed(entries.get(sid, {}), vault / 'slides'):
+                        raise InputError(f'Screenshots for {sid} changed after preparation. '
+                                         'Run process.py again before publishing.')
                 published = publish_bundle(bundle, vault, state, now, captures, work=args.work_dir)
                 state = reconcile_notes(args.notes, state)
                 write_cache(args.work_dir / 'url-cache.json', state)
@@ -2299,12 +2354,19 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             run_id = now.strftime('%Y%m%dT%H%M%SZ-') + uuid4().hex[:12]
             manifest_path = args.work_dir / f'manifest-{run_id}.json'
+            if not args.preview:
+                reopen_sources(state, {sid for sid, entry in entries_by_source(state).items()
+                                       if screenshots_changed(entry, vault / 'slides')})
             selected = select_batch(captures, state, now)
             batch = {}
             if not args.preview:
-                adapter = MediaAdapter(args.work_dir, model, run_id, tiktok_enabled=config.get('tiktok_enabled') is True)
+                adapter = MediaAdapter(args.work_dir, model, run_id, slides_root=vault / 'slides',
+                                       tiktok_enabled=config.get('tiktok_enabled') is True)
                 batch = run_batch(selected, adapter.prepare, state, run_id, resolve=adapter.resolve,
                                   persist=lambda s: write_cache(args.work_dir / 'url-cache.json', s), now=now)
+                batch['waiting_slides'] = waiting_slides(state, vault / 'slides', now)
+                if any(row['reason'] == 'carousel-fetch-unavailable' for row in batch['waiting_slides']):
+                    batch['messages'].append(SLIDES_REFUSED_MESSAGE)
             pending = pending_notes(state)
             summary = {**summarize(captures, state), **note_counts(args.notes, week)}
             if prior_index is not None:
