@@ -96,7 +96,7 @@ After each run, report every entry in `waiting_slides`. These saves are unfinish
   - `never-attempted`: it was not tried in this run, often because its screenshots changed and the batch was full. Run again.
   - Anything else: report the reason as written. It is not a verdict on the post.
 
-Pass on anything in `messages`. Also check `attempts`, where each entry has `source_id` and `temporary_reason`. If an entry has one of the first six reasons above but its `source_id` is not in `waiting_slides`, that save has no folder. Report it too. Never delete or change files in the user's folder.
+Pass on anything in `messages`. If one says the slides folder cannot be read, `waiting_slides` is incomplete, and screenshot saves cannot be published until the user fixes it. Also check `attempts`, where each entry has `source_id` and `temporary_reason`. If an entry has one of the first six reasons above but its `source_id` is not in `waiting_slides`, that save has no folder. Report it too. Never delete or change files in the user's folder.
 
 ## Source note contract
 

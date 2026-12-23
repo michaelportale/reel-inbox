@@ -126,6 +126,8 @@ Images are used in filename order, with numbers compared as numbers, so `IMG_9` 
 
 Keep the images downloaded on the Mac until the note is published. If one is still only in iCloud, the save waits as `slides-not-synced`. If the set of images or their order changes after preparation, the publisher refuses the old evidence, and the next `process.py` run prepares it again. Emptying the folder is the exception: the prepared copies are kept and stay valid.
 
+If the `slides/` folder itself cannot be read, the run says so in `messages` and carries on as if no save had screenshots. Evidence already prepared from screenshots is kept, but the publisher refuses it until the folder can be read again. Check the folder in Finder.
+
 The tool copies screenshots into `.work/` and never changes or deletes anything in a post's folder. Old folders stay until you remove them. The tool finds a folder by the post ID at the end of its name, so keep the space and the ID if you rename it.
 
 The tool cannot know how many slides the original post had, so a note made from screenshots is always `partial` and says "total unknown".
@@ -159,7 +161,7 @@ Not supported:
 | `slides-not-synced` | A screenshot is not fully on the Mac, or changed while being read | Never |
 | `screenshots-over-limit` | Too many screenshots, or too large | Never |
 
-The three runs do not need the same reason or need to be in a row. The save then closes as `blocked: retrieval-failed`. Timeouts, rate limits, lost network and local setup errors do not count. A save whose folder holds images is not closed by this rule.
+The three runs do not need the same reason or need to be in a row. The save then closes as `blocked: retrieval-failed`. Timeouts, rate limits, lost network and local setup errors do not count. A save whose folder holds images the tool can read is not closed by this rule.
 
 A refused carousel does not stop the run, so reels continue. After two different posts are refused in one run, that run makes no more slide fetches. The saves it passes over wait as `carousel-fetch-skipped` and go ahead of the refused ones in the next run. A skipped `/p/` link still tries yt-dlp once. A skip creates no screenshot folder. A rate limit or lost network still stops the whole batch.
 
@@ -173,4 +175,6 @@ A save also closes once its evidence is ready, even if the note is not published
 
 Replace `POST_ID` with the ID from the post's link. If there is no folder yet, create `slides/<saved date> <post ID>/` in the vault first. If the folder holds images, the tool uses them. If it is empty or missing, the tool fetches again. To force a new fetch, move the images out first. New saves are processed before reopened ones, so a full batch can delay it to a later run.
 
-Reopening keeps the note's path and your review decisions. Triage and publish the note again afterwards. Older `not-video` notes stay closed unless you reopen them this way.
+If you reopen a published save whose folder is empty and the fetch is refused, the note stays as it is while the save waits. Add screenshots to finish it.
+
+Reopening keeps the note's path and your review decisions, including anything you added to Next action and Human notes under your own `## ` headings. Do not use `## Claim`, `## Verdict and why` or `## Artifacts and evidence` for that: they end the protected section, and text after them is lost when the note is published again. Triage and publish the note again afterwards. Older `not-video` notes stay closed unless you reopen them this way.
