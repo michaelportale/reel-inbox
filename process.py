@@ -342,6 +342,9 @@ def fetch_slides(code: str, directory: Path) -> dict:
             raise SlideStop('carousel-fetch-unavailable')
         time.sleep(max(0, 3 - (time.monotonic() - last)))
         session.trust_env = False
+        # To fill in the next hop, requests reads a whole 3xx body before this guard sees the status.
+        # Redirects are refused here, so give it no hop to prepare.
+        session.get_redirect_target = lambda response: None
         kwargs.update(allow_redirects=False, stream=True, timeout=25)
         page = urlsplit(url).hostname == 'www.instagram.com'
         chunks, size = [], 0

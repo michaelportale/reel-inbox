@@ -153,8 +153,12 @@ class FakeWeb:
         class Session:
             trust_env = True
 
+            def get_redirect_target(self, response):
+                return 'https://www.instagram.com/elsewhere'
+
             def request(self, method, url, **kwargs):
-                web.requests.append(SimpleNamespace(url=url, kwargs=kwargs, trust_env=self.trust_env))
+                web.requests.append(SimpleNamespace(url=url, kwargs=kwargs, trust_env=self.trust_env,
+                                                    redirect_target=self.get_redirect_target(None)))
                 answer = web.responses.get(url, (200, JPEG))
                 if isinstance(answer, Exception):
                     raise answer
@@ -351,6 +355,11 @@ class FetchWorkerTests(unittest.TestCase):
         self.assertEqual(fake.options, {'quiet': True, 'max_connection_attempts': 1, 'request_timeout': 25,
                                         'iphone_support': False, 'download_comments': False,
                                         'save_metadata': False})
+
+    def test_requests_sees_no_redirect_target_so_leaves_the_body_unread(self):
+        # requests reads a whole 3xx body to work out the next hop, ahead of any size limit.
+        _, fake = self.fetch(sidecar(image(1)))
+        self.assertEqual([request.redirect_target for request in fake.requests], [None, None])
 
     def test_worker_mode_prints_only_json_and_needs_no_config(self):
         for responses, outcome in (({}, 'fetched'), ({PAGE: (429, b'')}, 'rate-limit')):
