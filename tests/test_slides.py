@@ -414,7 +414,7 @@ class SlidePreparationTests(unittest.TestCase):
         self.sleep = sleeper.start()
         self.addCleanup(sleeper.stop)
         self.fetches = []
-        self.unread = set()
+        self.unread, self.error = set(), 'unreadable'
 
     def worker(self, result, files=None):
         """A stand-in for both subprocesses: the fetch worker, then the OCR helper."""
@@ -424,7 +424,7 @@ class SlidePreparationTests(unittest.TestCase):
                 report = json.loads(done.stdout)
                 for row in report['frames']:
                     if row['image'] in self.unread:
-                        row['error'] = 'unreadable'
+                        row['error'] = self.error
                 done.stdout = json.dumps(report)
                 return done
             self.fetches.append((cmd, kwargs))
@@ -487,6 +487,12 @@ class SlidePreparationTests(unittest.TestCase):
                          ('partial', 'carousel', 2))
         self.assertEqual(result['assets']['gaps'],
                          ['No transcript: this is an image post.', 'Slide 2 could not be read.'])
+
+    def test_slide_with_an_empty_error_is_not_counted_as_read(self):
+        self.unread, self.error = {'slide-02.jpg'}, ''
+        result = self.fetch(self.fetched(2))
+        self.assertEqual((result['kind'], result['assets']['slides_read']), ('partial', 1))
+        self.assertIn('Slide 2 could not be read.', result['assets']['gaps'])
 
     def test_single_photo_is_an_image(self):
         result = self.fetch(self.fetched(1))
@@ -728,6 +734,54 @@ class ScreenshotFolderTests(unittest.TestCase):
                     self.assertEqual(self.read(name), {'kind': 'slides-not-synced'})
         self.assertFalse((self.work / 'assets' / 'instagram-Ab-_1' / 'prepared.json').exists())
 
+    def test_screenshot_rewritten_at_the_same_size_is_refused(self):
+        self.add('IMG_1.PNG')
+        path = self.folder / 'IMG_1.PNG'
+        listed = path.lstat()
+        self.assertEqual(p.read_screenshot(path, listed), (PNG + b'IMG_1.PNG', 'png'))
+        path.write_bytes(PNG + b'IMG_2.PNG')
+        os.utime(path, ns=(listed.st_atime_ns, listed.st_mtime_ns + 10**9))
+        self.assertEqual(path.stat().st_size, listed.st_size)
+        self.assertIsNone(p.read_screenshot(path, listed))
+
+    def test_screenshot_evicted_after_listing_is_not_opened(self):
+        self.add('IMG_1.PNG')
+        helper, lstat, evicted = self.adapter._helper, Path.lstat, []
+
+        def flagged(path):
+            info = lstat(path)
+            if path.name not in evicted:
+                return info
+            return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                                   st_flags=0x40000000)
+
+        def evict():
+            evicted.append('IMG_1.PNG')
+            return helper()
+
+        # The helper check runs between listing and copying; opening an evicted file would wait on a download.
+        with patch.object(Path, 'lstat', flagged), patch.object(self.adapter, '_helper', side_effect=evict), \
+                patch('process.os.open', side_effect=AssertionError('opened an evicted file')):
+            self.assertEqual(self.read(), {'kind': 'slides-not-synced'})
+        self.assertEqual(evicted, ['IMG_1.PNG'])
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
+    def test_unreadable_folder_counts_as_no_folder(self):
+        self.add('IMG_1.PNG')
+        for blocked in (self.root, self.folder):
+            with self.subTest(blocked.name):
+                blocked.chmod(0)
+                try:
+                    self.assertIsNone(self.read())
+                finally:
+                    blocked.chmod(0o700)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
+    def test_unreadable_image_keeps_the_save_waiting(self):
+        self.add('IMG_1.PNG')
+        (self.folder / 'IMG_1.PNG').chmod(0)
+        self.assertEqual(self.read(), {'kind': 'slides-not-synced'})
+
     def test_other_files_are_ignored_and_reported(self):
         self.add('clip.mov', 'notes.txt', '.DS_Store', data=b'not an image')
         (self.folder / 'sub.png').mkdir()
@@ -827,6 +881,10 @@ class ScreenshotFolderTests(unittest.TestCase):
         empty.mkdir()
         self.folder.mkdir()
         self.assertEqual(p.slides_folder(self.root, 'instagram-Ab-_1'), empty)
+        # Choosing the empty folder over one still syncing would fetch, or make evidence without those images.
+        self.add('.IMG_1.PNG.icloud', data=b'placeholder')
+        self.assertEqual(p.slides_folder(self.root, 'instagram-Ab-_1'), self.folder)
+        (self.folder / '.IMG_1.PNG.icloud').unlink()
         self.add('IMG_1.PNG')
         self.assertEqual(p.slides_folder(self.root, 'instagram-Ab-_1'), self.folder)
 
@@ -1304,6 +1362,9 @@ FOLDER_HELP = ('Instagram refused the slide fetch. Add screenshots to the listed
                'or check for a newer instaloader.')
 
 
+UNREADABLE = 'The slides folder in the vault cannot be read. Check it in Finder.'
+
+
 class SlideCommandTests(unittest.TestCase):
     """The real command against a temporary vault; only the subprocesses it starts are replaced."""
     def setUp(self):
@@ -1527,11 +1588,12 @@ class SlideCommandTests(unittest.TestCase):
         placeholder.write_bytes(b'placeholder')
         self.assertTrue(changed())
         placeholder.unlink()
-        folder.chmod(0)
-        try:
-            self.assertTrue(changed())
-        finally:
-            folder.chmod(0o700)
+        if os.geteuid():  # Root can read the folder whatever its mode.
+            folder.chmod(0)
+            try:
+                self.assertTrue(changed())
+            finally:
+                folder.chmod(0o700)
         real = os.fstat
 
         def growing(descriptor):
@@ -1567,6 +1629,39 @@ class SlideCommandTests(unittest.TestCase):
         self.assertEqual((code, error), (0, ''))
         self.assertEqual([path.name for path in self.notes.iterdir()], ['instagram-Cd_2.md'])
         self.assertEqual(self.entry()['preparation_run_id'], first['preparation_run_id'])
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
+    def test_unreadable_slides_root_affects_no_other_save(self):
+        self.save('p/Ab_1/', 'p/Cd_2/', 'reel/Re_3/')
+        self.screenshots('Ab_1', 1)
+        self.slides['Cd_2'], self.videos['Re_3'] = {'outcome': 'network'}, 'ERROR: something else'
+        first, = self.prepare()['pending_notes']
+        self.slides['Cd_2'] = 2
+        for mode in (0, 0o400):  # Unlistable, then listable but with nothing in it reachable.
+            with self.subTest(mode=mode):
+                self.root.chmod(mode)
+                try:
+                    manifest = self.prepare()
+                    published = self.publish(first)
+                finally:
+                    self.root.chmod(0o700)
+                self.assertEqual(manifest['messages'], [UNREADABLE])
+                reasons = {entry['source_id']: entry['temporary_reason'] or entry['outcome']
+                           for entry in manifest['attempts']}
+                self.assertEqual(reasons['instagram-Re_3'], 'ambiguous')
+                self.assertEqual(self.entry('Cd_2')['outcome'], 'ready')
+                # The finished evidence stays, but cannot be published until it can be compared.
+                self.assertIn(first['preparation_run_id'],
+                              [entry['preparation_run_id'] for entry in manifest['pending_notes']])
+                self.assertEqual(published[0], 2)
+                self.assertIn('Screenshots for instagram-Ab_1 changed', published[2])
+        self.assertEqual(self.prepare()['messages'], [])
+        self.assertEqual(self.publish(first)[::2], (0, ''))
+
+    def test_missing_slides_root_is_not_unreadable(self):
+        self.save()
+        self.assertEqual(self.prepare()['messages'], [])
+        self.assertFalse(self.root.exists())
 
     def test_reopen_uses_the_folder(self):
         self.save('p/Ab_1/')

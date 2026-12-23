@@ -33,6 +33,7 @@ HEADER = 'Capture log — do not edit by hand; use source notes for decisions.'
 LOGIN_MESSAGE = 'Re-login to the dedicated profile; affected links remain queued.'
 SLIDES_REFUSED_MESSAGE = ('Instagram refused the slide fetch. Add screenshots to the listed folder, '
                           'or check for a newer instaloader.')
+SLIDES_UNREADABLE_MESSAGE = 'The slides folder in the vault cannot be read. Check it in Finder.'
 TERMINAL = {'ready', 'partial', 'blocked'}
 STOP = {'network', 'rate-limit', 'login'}
 BLOCKED = {'not-video', 'removed', 'private', 'unresolved-url', 'retrieval-failed'}
@@ -1759,8 +1760,24 @@ def slides_folder(root: Path, sid: str) -> Path | None:
     except (FileNotFoundError, NotADirectoryError):
         return None
     if len(matches) > 1:
-        return next((path for path in matches if read_slides_folder(path)['images']), matches[0])
+        # Images still on their way from iCloud are as much the owner's choice as downloaded ones.
+        for path in matches:
+            listing = read_slides_folder(path)
+            if listing['images'] or listing['unsynced']:
+                return path
     return matches[0] if matches else None
+
+
+def slides_unreadable(root: Path) -> bool:
+    """Tell a slides folder that cannot be read from one that does not exist."""
+    try:
+        for path in root.iterdir():
+            path.lstat()  # A folder can allow listing its names but not reaching anything in it.
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return False
 
 
 def read_screenshot(path: Path, listed: os.stat_result) -> tuple[bytes, str] | None:
@@ -1915,7 +1932,8 @@ class InstagramSlideAdapter:
         try:
             if folder := slides_folder(root, sid):
                 return folder
-            # The parsed date is the first ten characters and can never hold a path separator.
+            # A saved date may be written without dashes. Parsing gives every folder the same YYYY-MM-DD form,
+            # which cannot hold a path separator.
             date = timestamp(capture['saved_at']).date().isoformat()
             # A missing vault is a moved or unsynced one, and a new one in its place would go unseen.
             if root.is_symlink() or not root.parent.is_dir():
@@ -1939,6 +1957,9 @@ class InstagramSlideAdapter:
             if folder is None:
                 return None
             listing = read_slides_folder(folder)
+        except OSError:
+            return None  # Most saves have no screenshots, so an unreadable folder must not hold them up.
+        try:
             if listing['unsynced']:
                 return {'kind': 'slides-not-synced'}
             images = listing['images']
@@ -1991,7 +2012,7 @@ class InstagramSlideAdapter:
         try:
             ocr = read_frames(frames, directory, self.deadline, caption, {}, helper, list(gaps))
             raw = ocr.read_bytes()
-            unread = [frame['slide'] for frame, item in zip(frames, json.loads(raw)['frames']) if item.get('error')]
+            unread = [frame['slide'] for frame, item in zip(frames, json.loads(raw)['frames']) if 'error' in item]
             slides_read = len(frames) - len(unread)
             result = {'source_id': sid,
                       # Screenshots have no expected total, so nothing shows that none are missing.
@@ -2362,7 +2383,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             run_id = now.strftime('%Y%m%dT%H%M%SZ-') + uuid4().hex[:12]
             manifest_path = args.work_dir / f'manifest-{run_id}.json'
-            if not args.preview:
+            unreadable = not args.preview and slides_unreadable(vault / 'slides')
+            # Screenshots that cannot be compared are not known to have changed, so their evidence is kept.
+            if not args.preview and not unreadable:
                 reopen_sources(state, {sid for sid, entry in entries_by_source(state).items()
                                        if screenshots_changed(entry, vault / 'slides')})
             selected = select_batch(captures, state, now)
@@ -2375,6 +2398,8 @@ def main(argv: list[str] | None = None) -> int:
                 batch['waiting_slides'] = waiting_slides(state, vault / 'slides', now)
                 if any(row['reason'] == 'carousel-fetch-unavailable' for row in batch['waiting_slides']):
                     batch['messages'].append(SLIDES_REFUSED_MESSAGE)
+                if unreadable:
+                    batch['messages'].append(SLIDES_UNREADABLE_MESSAGE)
             pending = pending_notes(state)
             summary = {**summarize(captures, state), **note_counts(args.notes, week)}
             if prior_index is not None:
