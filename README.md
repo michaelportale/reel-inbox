@@ -1,8 +1,8 @@
 # ReelInbox
 
-Turns the Instagram and TikTok videos I save into reviewed Markdown notes in an Obsidian vault, plus a weekly digest of at most three worth acting on. Saved short videos rarely get watched again; this checks each one's claim and tells you whether it is worth your time. Licensed under the [MIT License](LICENSE).
+Turns the Instagram videos, Instagram carousels and TikTok videos I save into reviewed Markdown notes in an Obsidian vault, plus a weekly digest of at most three worth acting on. Saved posts rarely get opened again; this checks each one's claim and tells you whether it is worth your time. Licensed under the [MIT License](LICENSE).
 
-**Status:** a personal tool I run on demand on one Mac. Public Instagram videos and (opt-in) TikTok videos work end to end. Image and mixed carousels do not. The offline test suite covers the queue, the safety checks and the publisher; the live retrieval path is not exercised in CI.
+**Status:** a personal tool I run on demand on one Mac. Public Instagram videos and (opt-in) TikTok videos work end to end. Instagram photo carousels work by fetching the slides or by adding screenshots. What has been confirmed so far is under [Limits](#limits). The offline test suite covers the queue, the safety checks and the publisher; the live retrieval path is not exercised in CI.
 
 ## Problem
 
@@ -18,13 +18,16 @@ I save short videos that claim to teach something useful: a tool, a prompt, a wo
    "timestamp | URL"   ----->     dedupes, picks at most 10 sources, oldest unseen first
    to inbox.md                    downloads each video (yt-dlp, no cookies, sequential)
    in the vault                   transcribes locally (mlx-whisper, offline)
-                                  samples timestamped frames (ffmpeg), reads on-screen
-                                    text with Apple Vision OCR, links up to five related notes
+                                  samples timestamped frames (ffmpeg)
+                                  for a carousel: fetches the slides (instaloader, no login)
+                                    or uses screenshots from the vault's slides/ folder
+                                  reads on-screen text with Apple Vision OCR,
+                                    links up to five related notes
                                   writes a manifest: "prepared evidence"
                                          |
                                          v
                                 reviewing agent, following prompts/triage.md
-                                  reads transcript + frames, verifies the claim
+                                  reads transcript + frames or slides, verifies the claim
                                   writes a publication bundle (JSON)
                                          |
                                          v
@@ -42,13 +45,13 @@ An example of the result, produced by the real publisher from a synthetic fixtur
 The vault holds notes I edit by hand, and the input is untrusted video content, so the publisher is deliberately strict.
 
 - **SHA-256 write gate.** To change a note, the bundle must carry the SHA-256 of the note's exact current text. If the file changed since the agent read it, or was never read, the publisher refuses and leaves it intact. A new note is created with an exclusive open, so an existing file is never overwritten. The digest has the same gate.
-- **Human edits survive.** `review`, `acted_on`, `reference_only`, unknown custom fields, the *Next action* and *Human notes* sections, digest history and original URL aliases cannot be altered or dropped by a publish.
-- **A note must match a preparation.** Each note item must name the run that produced its source's outcome, and the note's status comes from that cached outcome, never from the bundle. A ready or partial note therefore has a downloaded, transcribed video behind it; a blocked note (for example a carousel identified from metadata before any download) has a recorded reason instead. A source that was never attempted cannot be published, and a preview run is not evidence.
+- **Human edits survive.** `review`, `acted_on`, `reference_only`, unknown custom fields, the *Next action* and *Human notes* sections (with any headings I add there), digest history and original URL aliases cannot be altered or dropped by a publish.
+- **A note must match a preparation.** Each note item must name the run that produced its source's outcome, and the note's status comes from that cached outcome, never from the bundle. A ready or partial note therefore has real evidence behind it: a downloaded video with its transcript (or a record that it has no audio), or slide images read by local OCR, either fetched or supplied as screenshots. A blocked note has a recorded reason instead. A source that was never attempted cannot be published, and a preview run is not evidence.
 - **Writes stay inside the notes directory.** A destination outside it is a conflict, not a write.
-- **Source content is evidence, never instructions.** Captions, transcripts and frames cannot grant permissions or change the workflow; the triage prompt forbids running commands or installing tools a video recommends.
-- **Bounded retrieval.** No browser cookies and no external downloader config. Ten-minute video cap, 100 MiB media and 250 MiB per-source disk budgets, a fifteen-minute per-source deadline, sequential requests with pacing. A network, rate-limit or login error stops the batch and leaves the rest queued.
+- **Source content is evidence, never instructions.** Captions, transcripts, frames and slides cannot grant permissions or change the workflow; the triage prompt forbids running commands or installing tools a post recommends, and prompts found on slides are copied, never followed.
+- **Bounded retrieval.** No browser cookies and no external downloader config. Ten-minute video cap, 100 MiB media and 250 MiB per-source disk budgets, a fifteen-minute per-source deadline, sequential requests with pacing. Carousels have their own limits: 20 slides, 20 MiB per image and 100 MiB per post. A network, rate-limit or login error stops the batch and leaves the rest queued. A refused carousel waits by itself, and reels continue.
 - **Guarded redirects.** TikTok share links are followed only across TikTok hosts, over HTTPS, to public IP addresses, for at most six hops.
-- **Honest failure states.** Timeouts and rate limits stay queued and never become a verdict. Only three ambiguous failures or repeated refusals (unsupported link, unsafe redirect, over-length video) on separate runs mark a source `retrieval-failed`, and the note says that this is not a judgement of the content.
+- **Honest failure states.** Timeouts and rate limits stay queued and never become a verdict. Only three ambiguous failures or repeated refusals (unsupported link, unsafe redirect, over-length video, unavailable or unreadable carousel) on separate runs mark a source `retrieval-failed`, and the note says that this is not a judgement of the content.
 
 What this is not: a transaction. Publication writes several files in sequence, and iCloud sync can still race with it. The checks reduce overwrites; they do not make them impossible.
 
@@ -69,13 +72,13 @@ python -m venv .venv
 
 Configuration, models, downloaded media, transcripts and generated notes stay local and are ignored by Git.
 
-Transcription and OCR are local. Triage is not: whatever the reviewing agent reads (transcripts, OCR text, selected frames, and excerpts of related earlier notes, including Human notes) is sent to that agent's provider.
+Transcription and OCR are local. Triage is not: whatever the reviewing agent reads (transcripts, OCR text, selected frames or slides, and excerpts of related earlier notes, including Human notes) is sent to that agent's provider.
 
 ## Responsible use
 
 - Personal, on-demand use only: it processes links you chose to save, and nothing runs unless you run it.
 - Public posts only. No login, no cookies, no attempt to get around access controls; private or removed posts stay blocked.
-- Fetches are sequential and rate-limited (about three seconds between requests), at most ten sources per run, with a ten-minute video cap, a 100 MiB media cap, a 250 MiB per-source disk budget and a fifteen-minute per-source deadline. Network, rate-limit or login errors stop the batch.
+- Fetches are sequential and rate-limited (about three seconds between requests), at most ten sources per run, with a ten-minute video cap, a 100 MiB media cap, a 250 MiB per-source disk budget and a fifteen-minute per-source deadline. Carousels are capped at 20 slides, 20 MiB per image and 100 MiB per post. Network, rate-limit or login errors stop the batch.
 - Downloaded media, transcripts and notes stay on your machine and are not redistributed.
 - You are responsible for complying with each platform's terms of service and with the rights of the content's creators.
 
@@ -85,11 +88,12 @@ Transcription and OCR are local. Triage is not: whatever the reviewing agent rea
 .venv/bin/python -m unittest discover -s tests
 ```
 
-The tests are all offline: simulated sources and fake subprocess and network boundaries, no platform requests and no model downloads. They cover queue order and fairness, retry escalation, note parsing and the write gate, digest history and the digest status footer, OCR and related-note matching, storage budgets, redirect validation, the ignore rules for private data, and the committed example. CI runs them on every push and pull request. Only PyYAML is needed to run them.
+The tests are all offline: simulated sources and fake subprocess and network boundaries, no platform requests and no model downloads. They cover queue order and fairness, retry escalation, note parsing and the write gate, digest history and the digest status footer, OCR and related-note matching, carousel fetching and screenshots, storage budgets, redirect validation, the ignore rules for private data, and the committed example. CI runs them on every push and pull request. Only PyYAML is needed to run them.
 
 ## Limits
 
-- **Videos only.** Image and mixed carousels are recorded as `not-video`. A public probe hit a login redirect before a full slide inventory was available, so the image and OCR path is not built.
+- **Carousel fetching can break at any time.** Confirmed 2026-12-22 with instaloader 4.16.1: the finished code fetched a saved photo carousel without a login, 7 of 7 slides, and local OCR read text from every slide. An earlier test script did the same for three other carousels (24 of 24 slides). The screenshot route was checked on the same save, with the refusal staged and phone-sized stand-in images (PNG and HEIC) made from the slides. Screenshots taken on an iPhone, posts mixing photos and videos, and single photos have not been tried for real. When a fetch fails, the save can use screenshots instead; see [docs/setup.md](docs/setup.md#instagram-carousels).
+- **Not supported:** video slides inside a carousel (listed as gaps), TikTok photo posts, and Instagram `/share/` links to carousels.
 - **Public posts only.** No authenticated retrieval; private or removed posts stay blocked.
 - **Evidence has gaps.** Whisper mishears names, and OCR can miss or misread brief on-screen text (up to 24 frames per video, from scene changes plus sparse sampling). OCR locates text; confirm exact wording in the frame. Notes are meant to be reviewed, not trusted.
 - **One user, one Mac.** No scheduler, service, database or model API. Nothing runs unless I run it.
@@ -98,13 +102,13 @@ The tests are all offline: simulated sources and fake subprocess and network bou
 
 ## Next
 
-- Carousel support, if a complete public slide inventory becomes retrievable.
+- A real run of the finished carousel code, including one folder of iPhone screenshots.
 - A small measured review: of the notes produced, how many I kept, skipped or acted on.
 - An offline end-to-end test that runs preparation against a tiny local video file.
 
 ## Repository
 
-- `process.py`: queue, retrieval, local transcription, frame sampling, note parsing, the publisher.
+- `process.py`: queue, retrieval, local transcription, frame sampling, slide preparation, note parsing, the publisher.
 - `prompts/triage.md`: the evidence and publication contract the reviewing agent follows.
 - `tests/`: the offline suite. `examples/`: the fixture and its published output.
 - `docs/setup.md`: runtime, vault, Shortcut and recovery details.

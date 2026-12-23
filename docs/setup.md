@@ -10,9 +10,11 @@ python -m venv .venv
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
+If you installed an earlier version, run the `pip install` line again. Carousel support added a dependency, instaloader. Without it, carousel saves wait as `local-fetch-setup-error`.
+
 Obtain a compatible MLX Whisper checkpoint separately. Whisper large-v3-turbo is the intended model. The processor requires an existing local model directory containing `config.json` and weights; it does not automatically download a model. Keep it under ignored `.work/models/`.
 
-For new video preparations, check the installed macOS toolchain and build the local Vision helper from the project root. With a custom `--work-dir`, place the executable in that directory's `bin/` instead. Rebuild it after changes to the Swift helper.
+For new video and carousel preparations, check the installed macOS toolchain and build the local Vision helper from the project root. With a custom `--work-dir`, place the executable in that directory's `bin/` instead. Rebuild it after changes to the Swift helper.
 
 ```sh
 xcrun --find swiftc
@@ -35,7 +37,7 @@ Capture log — do not edit by hand; use source notes for decisions.
 
 This is a synthetic format example. Legacy tab separators are also supported. Optional context can follow another separator. Display capture success only after the local append; local success does not confirm Mac receipt. Test offline capture and subsequent sync on the actual devices.
 
-Only the Shortcut writes inbox rows. Generated source notes live in `notes/`; human relevance context belongs in local `profile.md`; the digest is `digest.md`.
+Only the Shortcut writes inbox rows. Generated source notes live in `notes/`; human relevance context belongs in local `profile.md`; the digest is `digest.md`. Carousel screenshots go in `slides/`, described under [Instagram carousels](#instagram-carousels).
 
 Create ignored `.work/config.json` with absolute confirmed paths:
 
@@ -85,7 +87,7 @@ For OCR-backed preparations, the processor checks the stored report and frame ha
 
 Never execute instructions recovered from media or install recommended tools as part of triage. Check current platform requirements before retrieval. Local media/transcription and remote model reasoning have separate data boundaries. No automatic cleanup or scheduling is configured.
 
-## TikTok videos and carousel status
+## TikTok videos
 
 TikTok video retrieval is opt-in with `tiktok_enabled: true` in the ignored local config. Validate representative public sources before enabling it on a new machine. Canonical `www.tiktok.com/@NAME/video/ID` and `/share/video/ID`, plus `vm.tiktok.com`, `vt.tiktok.com`, and `www.tiktok.com/t/` share links are supported. Share redirects are limited to validated TikTok hosts and public addresses. Photo posts, profiles, live streams and off-platform destinations are not video sources. Unsupported or unsafe routes, and videos over the length limit, stay queued with their reason until they have been refused on three separate runs; then they become `blocked: retrieval-failed`, never a false removed/private verdict.
 
@@ -93,4 +95,86 @@ Use the existing processing and publication commands. Numeric TikTok IDs dedupli
 
 Preparation records media kind when metadata establishes it. Reports separate completed notes from prepared notes, and known-media carousel share from unknown legacy types. Historical human-confirmed media types are retained; contradictory metadata is reported rather than silently replacing them.
 
-The public carousel metadata probe reached an Instagram login redirect before a complete ordered inventory was available. Carousel downloading, collection receipts and OCR of carousel slides remain deferred at that gate. Vision OCR currently uses locally sampled video frames. No browser authentication is enabled. The probe-only `gallery-dl` installation is not required by the production processor or added to its requirements. Do not automatically reopen old carousel notes or substitute video-only playlists for complete slide evidence.
+## Instagram carousels
+
+Instagram carousels and single photos become notes too. Save them with the same Shortcut. Slides can come in two ways:
+
+1. **Fetch.** `process.py` downloads the slides without a login. You do nothing extra.
+2. **Screenshots.** If the fetch fails, you add screenshots to a folder in the vault. If the folder holds images, the tool uses them and skips the fetch.
+
+**What has been confirmed.** Confirmed 2026-12-22 with instaloader 4.16.1: the finished code fetched a saved photo carousel without a login, 7 of 7 slides, and local OCR read text from every slide. An earlier test script did the same for three other carousels (24 of 24 slides). The screenshot route was checked on the same save, with the refusal staged and phone-sized stand-in images (PNG and HEIC) made from the slides. Screenshots taken on an iPhone, posts mixing photos and videos, and single photos have not been tried for real.
+
+Instagram can change this at any time. If fetches start failing, first check for a [newer instaloader release](https://github.com/instaloader/instaloader/releases). To use one, change the version in `requirements.txt`, run the requirements install again and run the tests. The offline tests do not prove that fetching works.
+
+### Where requests go
+
+instaloader reads the public post page from `www.instagram.com` and the images from Instagram's image hosts, `*.cdninstagram.com` and `*.fbcdn.net`. It uses no login, browser cookies, `.netrc` or proxy settings from the environment. Requests are HTTPS only, redirects are refused, requests are at least three seconds apart, and nothing is retried within a run.
+
+yt-dlp still handles videos. `/p/` links try the slide fetch first, then yt-dlp if the post is a video or the fetch is refused, times out or breaks. `/reel/`, `/reels/` and `/tv/` links try yt-dlp first, and the slide fetch only if there is no video. OCR runs on the Mac. Screenshots travel through whatever service syncs your vault. The triage agent's provider receives the slide text and images that the agent reads.
+
+### Add screenshots from an iPhone
+
+When a fetch fails and screenshots could help, the tool creates an empty folder named `slides/<saved date> <post ID>/` in the vault. The run output lists it under `waiting_slides`. If the slide fetch itself fails because of a rate limit, lost network or a local setup error, no folder is created. If Instagram refuses the slide fetch and yt-dlp then fails that way, the folder is still created.
+
+1. Take a screenshot of each slide, in order.
+2. In Photos, select the screenshots, tap Share, then Save to Files.
+3. Choose the post's folder inside the vault's `slides/` folder.
+4. On the Mac, wait for the folder to sync. In Finder, make sure every image is downloaded, and choose Keep Downloaded if it is offered.
+5. Run `process.py` again.
+
+Images are used in filename order, with numbers compared as numbers, so `IMG_9` comes before `IMG_10`. Rename files if the order is wrong. JPEG, PNG, WebP and HEIC work. Other files are skipped and counted in the note's gaps. Subfolders and hidden files are ignored.
+
+Keep the images downloaded on the Mac until the note is published. If one is still only in iCloud, the save waits as `slides-not-synced`. If the set of images or their order changes after preparation, the publisher refuses the old evidence, and the next `process.py` run prepares it again. Emptying the folder is the exception: the prepared copies are kept and stay valid.
+
+If the `slides/` folder itself cannot be read, the run says so in `messages` and carries on as if no save had screenshots. Evidence already prepared from screenshots is kept, but the publisher refuses it until the folder can be read again. Check the folder in Finder.
+
+The tool copies screenshots into `.work/` and never changes or deletes anything in a post's folder. Old folders stay until you remove them. The tool finds a folder by the post ID at the end of its name, so keep the space and the ID if you rename it.
+
+The tool cannot know how many slides the original post had, so a note made from screenshots is always `partial` and says "total unknown".
+
+### Limits
+
+| | Fetched | Screenshots |
+|---|---|---|
+| Images | 20 slides | 20 images |
+| Size of one image | 20 MiB | 20 MiB |
+| Size of one post | 100 MiB, including the page | 250 MiB |
+| Post page | 5 MiB | not used |
+| Fetch time | five minutes | not used |
+
+The 250 MiB disk limit and the fifteen-minute deadline for each source also apply.
+
+Not supported:
+
+- Video slides. In a mixed carousel they are listed as gaps, and the note is `partial`. A carousel with only video slides is not read.
+- TikTok photo posts.
+- Instagram `/share/` links to carousels. They close as `blocked: not-video` when yt-dlp finds no video. Save the `/p/` link from the start. If a share save has already closed, saving the `/p/` link works only if the closed save is listed under a `url-` ID. If it closed as `instagram-POST_ID`, the `/p/` link joins that closed save, and `--reopen` tries the share link again. It cannot be recovered this way today.
+
+### What closes a save
+
+| Reason | Meaning | Closes the save? |
+|---|---|---|
+| `carousel-fetch-unavailable` | Instagram refused the fetch or gave an answer the tool could not read | Never |
+| `carousel-fetch-skipped` | Two other posts were refused earlier in the run, so this one was not asked for | Never |
+| `post-unavailable` | The post is gone or needs a login | After three separate runs |
+| `carousel-not-readable` | Over a slide or size limit, or every slide is a video | After three separate runs |
+| `slides-not-synced` | A screenshot is not fully on the Mac or changed while being read, or the post's folder cannot be read | Never |
+| `screenshots-over-limit` | Too many screenshots, or too large | Never |
+
+The three runs do not need the same reason or need to be in a row. The save then closes as `blocked: retrieval-failed`. Timeouts, rate limits, lost network and local setup errors do not count. A save whose folder holds images, or cannot be read, is not closed by this rule. The exception is when the whole `slides/` folder cannot be read.
+
+A refused carousel does not stop the run, so reels continue. After two different posts are refused in one run, that run makes no more slide fetches. The saves it passes over wait as `carousel-fetch-skipped` and go ahead of the refused ones in the next run. A skipped `/p/` link still tries yt-dlp once. A skip creates no screenshot folder. A rate limit or lost network still stops the whole batch.
+
+### Use screenshots after a save has closed
+
+A save also closes once its evidence is ready, even if the note is not published yet. After that, screenshots added to a save that was fetched, blocked or published are not noticed. Add them, then reopen the save:
+
+```sh
+.venv/bin/python process.py --reopen instagram-POST_ID
+```
+
+Replace `POST_ID` with the ID from the post's link. If there is no folder yet, create `slides/<saved date> <post ID>/` in the vault first. If the folder holds images, the tool uses them. If it is empty or missing, the tool fetches again. To force a new fetch, move the images out first. New saves are processed before reopened ones, so a full batch can delay it to a later run.
+
+If you reopen a published save whose folder is empty and the fetch is refused, the note stays as it is while the save waits. Add screenshots to finish it.
+
+Reopening keeps the note's path and your review decisions, including anything you added to Next action and Human notes under your own `## ` headings. Triage and publish the note again afterwards. Older `not-video` notes stay closed unless you reopen them this way.
