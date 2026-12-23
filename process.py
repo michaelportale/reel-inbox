@@ -1758,7 +1758,10 @@ def slides_folder(root: Path, sid: str) -> Path | None:
     if len(matches) > 1:
         # Images still on their way from iCloud are as much the owner's choice as downloaded ones.
         for path in matches:
-            listing = read_slides_folder(path)
+            try:
+                listing = read_slides_folder(path)
+            except OSError:
+                return path  # It may hold the owner's images, so the caller has to see that it cannot be read.
             if listing['images'] or listing['unsynced']:
                 return path
     return matches[0] if matches else None

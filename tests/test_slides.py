@@ -1681,6 +1681,24 @@ class SlideCommandTests(unittest.TestCase):
             folder.chmod(0o700)
         self.assertEqual(self.prepare()['pending_notes'][0]['assets']['slide_source'], 'screenshots')
 
+    @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
+    def test_unreadable_duplicate_folder_never_closes_its_save(self):
+        self.save('p/Ab_1/')
+        self.screenshots('Ab_1', 1)
+        self.slides['Ab_1'] = {'outcome': 'post-unavailable'}
+        folder, = self.root.iterdir()
+        (self.root / '2000-01-01 Ab_1').mkdir()
+        folder.chmod(0)
+        try:
+            for _ in range(4):
+                manifest = self.prepare()
+                self.assertIsNone(self.entry()['outcome'])
+                self.assertEqual([(row['reason'], Path(row['folder']).name) for row in manifest['waiting_slides']],
+                                 [('slides-not-synced', folder.name)])
+        finally:
+            folder.chmod(0o700)
+        self.assertEqual(self.prepare()['pending_notes'][0]['assets']['slide_source'], 'screenshots')
+
     def test_missing_slides_root_is_not_unreadable(self):
         self.save()
         self.assertEqual(self.prepare()['messages'], [])
