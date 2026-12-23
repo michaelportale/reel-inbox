@@ -91,7 +91,7 @@ After each run, report every entry in `waiting_slides`. These saves are unfinish
   - `carousel-fetch-skipped`: this post was not asked for, because two others were refused earlier in the run. Do not call it refused. It goes ahead of the refused saves in the next run, so the user only needs to run again later.
   - `post-unavailable`: the post is gone or needs a login. Three separate runs with this kind of failure close the save. Screenshots help only if the user can still open the post.
   - `carousel-not-readable`: the post is over a slide or size limit, or every slide is a video. This also counts toward the three runs. The user can add up to 20 screenshots of the slides that matter.
-  - `slides-not-synced`: an image is not fully on this Mac, or it changed while being read. Ask the user to download the folder in Finder, then run again.
+  - `slides-not-synced`: an image is not fully on this Mac or changed while being read, or the folder itself cannot be read. Ask the user to open the folder in Finder, download its images or fix its permissions, then run again.
   - `screenshots-over-limit`: there are too many images, or they are too large. Limits are in `docs/setup.md`.
   - `never-attempted`: it was not tried in this run, often because its screenshots changed and the batch was full. Run again.
   - Anything else: report the reason as written. It is not a verdict on the post.

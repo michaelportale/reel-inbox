@@ -1950,11 +1950,15 @@ class InstagramSlideAdapter:
             return {'kind': kind}
         try:
             folder = slides_folder(self.slides_root, sid)
-            if folder is None:
-                return None
+        except OSError:
+            return None  # Most saves have no screenshots, so an unreadable slides root must not hold them up.
+        if folder is None:
+            return None
+        try:
             listing = read_slides_folder(folder)
         except OSError:
-            return None  # Most saves have no screenshots, so an unreadable folder must not hold them up.
+            # This post does have a folder, and its save must not close while the owner's images may be in it.
+            return {'kind': 'slides-not-synced'}
         try:
             if listing['unsynced']:
                 return {'kind': 'slides-not-synced'}

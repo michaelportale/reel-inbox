@@ -766,15 +766,22 @@ class ScreenshotFolderTests(unittest.TestCase):
         self.assertEqual(evicted, ['IMG_1.PNG'])
 
     @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
-    def test_unreadable_folder_counts_as_no_folder(self):
+    def test_unreadable_root_counts_as_no_folder(self):
         self.add('IMG_1.PNG')
-        for blocked in (self.root, self.folder):
-            with self.subTest(blocked.name):
-                blocked.chmod(0)
-                try:
-                    self.assertIsNone(self.read())
-                finally:
-                    blocked.chmod(0o700)
+        self.root.chmod(0)
+        try:
+            self.assertIsNone(self.read())
+        finally:
+            self.root.chmod(0o700)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
+    def test_unreadable_post_folder_keeps_the_save_waiting(self):
+        self.add('IMG_1.PNG')
+        self.folder.chmod(0)
+        try:
+            self.assertEqual(self.read(), {'kind': 'slides-not-synced'})
+        finally:
+            self.folder.chmod(0o700)
 
     @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
     def test_unreadable_image_keeps_the_save_waiting(self):
@@ -1657,6 +1664,22 @@ class SlideCommandTests(unittest.TestCase):
                 self.assertIn('Screenshots for instagram-Ab_1 changed', published[2])
         self.assertEqual(self.prepare()['messages'], [])
         self.assertEqual(self.publish(first)[::2], (0, ''))
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
+    def test_unreadable_post_folder_never_closes_its_save(self):
+        self.save('p/Ab_1/')
+        self.screenshots('Ab_1', 1)
+        self.slides['Ab_1'] = {'outcome': 'post-unavailable'}
+        folder, = self.root.iterdir()
+        folder.chmod(0)
+        try:
+            for _ in range(4):
+                manifest = self.prepare()
+                self.assertIsNone(self.entry()['outcome'])
+                self.assertEqual([row['reason'] for row in manifest['waiting_slides']], ['slides-not-synced'])
+        finally:
+            folder.chmod(0o700)
+        self.assertEqual(self.prepare()['pending_notes'][0]['assets']['slide_source'], 'screenshots')
 
     def test_missing_slides_root_is_not_unreadable(self):
         self.save()
