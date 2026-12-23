@@ -35,7 +35,11 @@ TERMINAL = {'ready', 'partial', 'blocked'}
 STOP = {'network', 'rate-limit', 'login'}
 BLOCKED = {'not-video', 'removed', 'private', 'unresolved-url', 'retrieval-failed'}
 # Refusals that repeat identically on every run; without a cap they occupy batch slots forever.
-REFUSED = {'unsupported-url', 'unsupported-platform', 'unsafe-redirect', 'duration-limit'}
+REFUSED = {'unsupported-url', 'unsupported-platform', 'unsafe-redirect', 'duration-limit',
+           'post-unavailable', 'carousel-not-readable'}
+# Image posts that did not finish; these take turns, so a refused few cannot hold every batch slot.
+SLIDE_WAITING = {'carousel-fetch-unavailable', 'post-unavailable', 'carousel-not-readable',
+                 'slides-not-synced', 'screenshots-over-limit'}
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
 MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'unknown'}
 SLIDE_LIMIT = 20
@@ -497,8 +501,11 @@ def select_batch(captures: list[dict], cache: dict, now: datetime) -> list[dict]
         if entry.get('retry_after') and timestamp(entry['retry_after']) > now:
             continue
         group['attempted'] = entry.get('attempted', False)
+        if entry.get('last_attempt_at'):
+            group['last_attempt_at'] = entry['last_attempt_at']
         eligible.append(group)
-    return sorted(eligible, key=lambda c: (c['attempted'], timestamp(c['saved_at'])))[:10]
+    return sorted(eligible, key=lambda c: (c['attempted'], timestamp(c.get('last_attempt_at') or c['saved_at']),
+                                           timestamp(c['saved_at'])))[:10]
 
 
 def initial_entry(capture: dict) -> dict:
@@ -617,6 +624,7 @@ def reopen_sources(cache: dict, source_ids: set[str]) -> None:
         entry.update(outcome=None, blocked_reason=None, ambiguous_failures=0,
                      last_counted_run_id=None, retry_after=None, temporary_reason=None,
                      processed=False, refresh_requested=True, assets={})
+        entry.pop('last_attempt_at', None)
         # Retain attempted priority and note path, even for an explicitly reopened item.
         save_entry(cache, entry)
 
@@ -667,6 +675,10 @@ def run_batch(selected: list[dict], fetch: Callable, cache: dict, run_id: str,
             result = resolution
         seen.add(sid)
         entry = apply_result(entry, result, run_id)
+        # Only a save that is still waiting on slides gives up its place; a stale time must not outlive that.
+        entry.pop('last_attempt_at', None)
+        if result['kind'] in SLIDE_WAITING:
+            entry['last_attempt_at'] = (now or datetime.now(timezone.utc)).isoformat()
         save_entry(cache, entry)
         if result['kind'] == 'rate-limit' and result.get('retry_after'):
             cache['retry_after'] = result['retry_after']
@@ -1952,15 +1964,17 @@ class InstagramSlideAdapter:
 class MediaAdapter:
     """Platform routing only; cache, selection and retry ownership remain in run_batch."""
     def __init__(self, work: Path, model: Path, run_id: str, *, tiktok_enabled: bool = False,
-                 request: Callable = https_head, resolver: Callable = public_addresses):
+                 request: Callable = https_head, resolver: Callable = public_addresses,
+                 slides_root: Path | None = None):
         self.instagram = PublicInstagramAdapter(work, model, run_id)
+        self.slides = InstagramSlideAdapter(work, run_id, slides_root)
         self.tiktok = PublicTikTokAdapter(work, model, run_id)
         self.tiktok_enabled = tiktok_enabled
         self.request, self.resolver = request, resolver
         self.last_request = 0.0
 
     def resolve(self, capture: dict) -> dict:
-        self.instagram.deadline = self.tiktok.deadline = time.monotonic() + 900
+        self.instagram.deadline = self.tiktok.deadline = self.slides.deadline = time.monotonic() + 900
         self._sync_request_clocks()
         try:
             return self._resolve(capture)
@@ -1968,8 +1982,10 @@ class MediaAdapter:
             self._sync_request_clocks()
 
     def _sync_request_clocks(self) -> None:
-        latest = max(self.last_request, self.instagram.last_request, self.tiktok.last_request)
-        self.last_request = self.instagram.last_request = self.tiktok.last_request = latest
+        adapters = (self, self.instagram, self.tiktok, self.slides)
+        latest = max(adapter.last_request for adapter in adapters)
+        for adapter in adapters:
+            adapter.last_request = latest
 
     def _resolve(self, capture: dict) -> dict:
         parsed = parse_source_url(capture['original_url'])
@@ -1992,21 +2008,54 @@ class MediaAdapter:
 
     def prepare(self, capture: dict) -> dict:
         sid = capture['source_id']
+        parsed = parse_source_url(capture.get('retrieval_url', ''))
+        canonical = parsed['kind'] == 'canonical' and parsed['source_id'] == sid
         if sid.startswith('instagram-'):
-            adapter = self.instagram
-        elif sid.startswith('tiktok-') and self.tiktok_enabled:
-            adapter = self.tiktok
-            parsed = parse_source_url(capture.get('retrieval_url', ''))
-            if parsed['kind'] != 'canonical' or parsed['source_id'] != sid:
-                return {'kind': 'identity-conflict'}
-        else:
-            return {'kind': 'unsupported-platform'}
+            return self._prepare_post(capture) if canonical else self._attempt(self.instagram.prepare, capture)
+        if sid.startswith('tiktok-') and self.tiktok_enabled:
+            return self._attempt(self.tiktok.prepare, capture) if canonical else {'kind': 'identity-conflict'}
+        return {'kind': 'unsupported-platform'}
+
+    def _attempt(self, prepare: Callable, capture: dict) -> dict:
         # The source spacing is global across platforms, not per adapter.
         self._sync_request_clocks()
         try:
-            return adapter.prepare(capture)
+            return prepare(capture)
         finally:
             self._sync_request_clocks()
+
+    def _prepare_post(self, capture: dict) -> dict:
+        """Try the path an Instagram link suggests first, then the other one if the post turns out to need it."""
+        receipt = self.instagram.work / 'assets' / capture['source_id'] / 'prepared.json'
+        if os.path.lexists(receipt) and not capture.get('refresh_requested'):
+            return self._attempt(self.instagram.prepare, capture)
+        if (supplied := self.slides.from_folder(capture)) is not None:
+            return supplied
+
+        def not_video(result):
+            return result['kind'] == 'blocked' and result.get('blocked_reason') == 'not-video'
+
+        unavailable = {'kind': 'carousel-fetch-unavailable'}
+        post_link = urlsplit(capture['retrieval_url']).path.startswith('/p/')
+        if not post_link:
+            video = self._attempt(self.instagram.prepare, capture)
+            if not not_video(video):
+                return video
+        result = slides = self._attempt(self.slides.fetch, capture)
+        refused = slides['kind'] == 'carousel-fetch-unavailable'
+        if post_link and (refused or slides['kind'] == 'video'):
+            result = self._attempt(self.instagram.prepare, capture)
+            # After a refusal, an unclear answer from the video path says nothing new about the post.
+            if not_video(result) or (refused and result['kind'] in {'login', 'ambiguous'}):
+                result = unavailable
+        elif slides['kind'] == 'video':
+            result = unavailable
+        # Screenshots help only when the slides failed for a reason that another run may not fix.
+        slides_failed = (slides['kind'] not in {'ready', 'partial', 'video', 'rate-limit', 'network'}
+                         and not slides['kind'].startswith('local-'))
+        if result == unavailable or (slides_failed and result['kind'] not in {'ready', 'partial'}):
+            self.slides.offer_folder(capture)
+        return result
 
 
 def checked_existing(path: Path, expected: str | None) -> str | None:

@@ -1,5 +1,7 @@
 """Offline contracts for carousel slide evidence."""
 import contextlib
+import copy
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -823,6 +825,320 @@ class ScreenshotFolderTests(unittest.TestCase):
         self.assertEqual(p.slides_folder(self.root, 'instagram-Ab-_1'), empty)
         self.add('IMG_1.PNG')
         self.assertEqual(p.slides_folder(self.root, 'instagram-Ab-_1'), self.folder)
+
+
+NOT_VIDEO = 'ERROR: There is no video in this post'
+LOGIN = 'ERROR: The webpage request was redirected to the login page'
+REFUSAL = {'outcome': 'carousel-fetch-unavailable'}
+WAIT = {'kind': 'carousel-fetch-unavailable'}
+
+
+class SlideRoutingTests(unittest.TestCase):
+    """Real adapters throughout; only the subprocesses they start are replaced."""
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        base = Path(scratch.name).resolve()
+        self.work = base / 'work'
+        self.work.mkdir()
+        install_stub_vision(self.work)
+        (base / 'vault').mkdir()
+        self.root = base / 'vault' / 'slides'
+        self.slides, self.videos, self.calls = {}, {}, []
+        self.now = datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
+        self.runs = 0
+        self.new_adapter()
+        sleeper = patch('process.time.sleep')
+        self.sleep = sleeper.start()
+        self.addCleanup(sleeper.stop)
+        worker = patch('process.bounded_run', side_effect=self.command)
+        worker.start()
+        self.addCleanup(worker.stop)
+
+    def new_adapter(self):
+        self.runs += 1
+        self.run_id = f'run-{self.runs}'
+        self.adapter = p.MediaAdapter(self.work, self.work, self.run_id, slides_root=self.root)
+
+    def command(self, cmd, **kwargs):
+        done = subprocess.CompletedProcess(cmd, 0, '', '')
+        fetch = next((arg for arg in cmd if arg.startswith('--fetch-slides=')), None)
+        if fetch:
+            code = fetch.partition('=')[2]
+            self.calls.append(('slides', code))
+            answer = self.slides[code]
+            if answer == 'ready':
+                (Path(cmd[cmd.index('--output') + 1]) / 'slide-01.jpg').write_bytes(JPEG)
+                answer = {'outcome': 'fetched', 'shortcode': code, 'caption': '', 'expected': 1, 'slides': slides(1)}
+            done.stdout = json.dumps(answer)
+        elif '--dump-single-json' in cmd:
+            code = p.urlsplit(cmd[-1]).path.strip('/').split('/')[-1]
+            self.calls.append(('video', code))
+            answer = self.videos[code]
+            if isinstance(answer, BaseException):
+                raise answer
+            if isinstance(answer, str) and answer != 'ready':
+                done.returncode, done.stderr = 1, answer
+            else:
+                done.stdout = json.dumps({'id': code} if answer == 'ready' else answer)
+        elif '--load-info-json' in cmd:
+            (Path(cmd[-1]).parent / 'media.mp4').write_bytes(b'synthetic video')
+        elif cmd[0] == 'ffprobe':
+            done.stdout = '{"format":{"duration":"1"},"streams":[{"codec_type":"audio"}]}'
+        elif '--transcribe' in cmd:
+            Path(cmd[-1]).write_text('{"text":"speech","segments":[]}')
+        else:
+            return fixture_visual_command(cmd)
+        return done
+
+    def capture(self, link, saved_at='2026-12-01T00:00:00Z'):
+        return {'original_url': f'https://www.instagram.com/{link}', 'saved_at': saved_at, 'context': ''}
+
+    def prepare(self, link, **extra):
+        """Resolve and prepare one save with a fresh adapter; returns its result and the network calls."""
+        self.new_adapter()
+        self.calls = []
+        capture = self.capture(link)
+        resolution = self.adapter.resolve(capture)
+        result = self.adapter.prepare({**capture, 'retrieval_url': p.clean_url(capture['original_url']),
+                                       **resolution, **extra})
+        return result, self.calls
+
+    def run_batch(self, captures, cache):
+        self.new_adapter()
+        self.now += timedelta(days=1)
+        selected = p.select_batch(captures, cache, self.now)
+        return p.run_batch(selected, self.adapter.prepare, cache, self.run_id,
+                           resolve=self.adapter.resolve, now=self.now)
+
+    def folder(self, code):
+        return p.slides_folder(self.root, f'instagram-{code}')
+
+    def screenshot(self, code, data=PNG):
+        folder = self.root / f'2026-12-01 {code}'
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'IMG_1.PNG').write_bytes(data)
+
+    def test_post_link_uses_slides_first(self):
+        self.slides['A'] = 'ready'
+        result, calls = self.prepare('p/A/')
+        self.assertEqual((result['kind'], result['media_kind'], calls), ('ready', 'image', [('slides', 'A')]))
+        self.slides['V'], self.videos['V'] = {'outcome': 'video'}, 'ready'
+        result, calls = self.prepare('p/V/')
+        self.assertEqual((result['kind'], result['media_kind'], calls),
+                         ('ready', 'video', [('slides', 'V'), ('video', 'V')]))
+        self.assertFalse(self.root.exists())
+
+    def test_reel_link_never_fetches_slides_when_it_is_a_video(self):
+        for path in ('reel', 'reels', 'tv'):
+            with self.subTest(path):
+                self.videos[path] = 'ready'
+                result, calls = self.prepare(f'{path}/{path}/')
+                self.assertEqual((result['kind'], result['media_kind'], calls), ('ready', 'video', [('video', path)]))
+
+    def test_link_from_the_middle_of_a_carousel_fetches_the_whole_post(self):
+        self.slides['A'] = 'ready'
+        result, calls = self.prepare('p/A/?img_index=3')
+        self.assertEqual((result['kind'], calls), ('ready', [('slides', 'A')]))
+
+    def test_reel_link_with_no_video_uses_slides(self):
+        for code, answer in (('A', NOT_VIDEO), ('B', {'_type': 'playlist', 'id': 'B'})):
+            self.slides[code], self.videos[code] = 'ready', answer
+            result, calls = self.prepare(f'reel/{code}/')
+            self.assertEqual((result['kind'], calls), ('ready', [('video', code), ('slides', code)]))
+        for code, answer, kind in (('L', LOGIN, 'login'), ('T', subprocess.TimeoutExpired('metadata', 90), 'timeout'),
+                                   ('M', 'ERROR: something else', 'ambiguous')):
+            with self.subTest(kind):
+                self.videos[code] = answer
+                self.assertEqual(self.prepare(f'reel/{code}/'), ({'kind': kind}, [('video', code)]))
+        self.assertFalse(self.root.exists())
+
+    def test_share_links_keep_the_video_path(self):
+        self.videos['S'] = {'_type': 'playlist', 'id': 'A'}
+        result, calls = self.prepare('share/S/')
+        self.assertEqual((result['kind'], result['blocked_reason'], calls), ('blocked', 'not-video', [('video', 'S')]))
+        # A known short link keeps its own address, whatever the cache says it leads to.
+        result, calls = self.prepare('share/S/', source_id='instagram-A')
+        self.assertEqual((result['blocked_reason'], calls[-1]), ('not-video', ('video', 'S')))
+        self.assertNotIn('slides', [kind for kind, _ in calls])
+
+    def test_refused_post_link_still_tries_video_once(self):
+        self.slides['A'], self.videos['A'] = REFUSAL, 'ready'
+        result, calls = self.prepare('p/A/')
+        self.assertEqual((result['kind'], calls), ('ready', [('slides', 'A'), ('video', 'A')]))
+        self.assertIsNone(self.folder('A'))
+        for code, answer in (('B', NOT_VIDEO), ('C', LOGIN), ('D', 'ERROR: something else')):
+            with self.subTest(answer):
+                self.slides[code], self.videos[code] = REFUSAL, answer
+                self.assertEqual(self.prepare(f'p/{code}/'), (WAIT, [('slides', code), ('video', code)]))
+                self.assertTrue(self.folder(code).is_dir())
+        for code, answer, kind in (('E', 'HTTP Error 429', 'rate-limit'), ('F', 'network is unreachable', 'network')):
+            with self.subTest(kind):
+                self.slides[code], self.videos[code] = REFUSAL, answer
+                self.assertEqual(self.prepare(f'p/{code}/')[0], {'kind': kind})
+
+    def test_login_from_a_post_known_to_be_a_video_is_unchanged(self):
+        self.slides['A'], self.videos['A'] = {'outcome': 'video'}, LOGIN
+        self.assertEqual(self.prepare('p/A/')[0], {'kind': 'login'})
+        self.assertIsNone(self.folder('A'))
+
+    def test_paths_that_blame_each_other_wait(self):
+        for link in ('p/A/', 'reel/B/'):
+            with self.subTest(link):
+                code = link.split('/')[1]
+                self.slides[code], self.videos[code] = {'outcome': 'video'}, NOT_VIDEO
+                result, calls = self.prepare(link)
+                self.assertEqual((result, len(calls)), (WAIT, 2))
+                self.assertTrue(self.folder(code).is_dir())
+
+    def test_slide_failures_offer_a_folder_unless_retrying_or_local(self):
+        for index, (outcome, kind, offered) in enumerate((
+                ('post-unavailable', 'post-unavailable', True), ('carousel-not-readable', 'carousel-not-readable', True),
+                ('timeout', 'timeout', True), ('identity-conflict', 'identity-conflict', True),
+                ('rate-limit', 'rate-limit', False), ('network', 'network', False),
+                ('unknown', 'local-fetch-setup-error', False))):
+            for path in ('p', 'reel'):
+                with self.subTest(outcome=outcome, path=path):
+                    code = f'{path}{index}'
+                    self.slides[code], self.videos[code] = {'outcome': outcome}, NOT_VIDEO
+                    self.assertEqual(self.prepare(f'{path}/{code}/')[0], {'kind': kind})
+                    self.assertEqual(self.folder(code) is not None, offered)
+
+    def test_folder_that_cannot_be_made_keeps_the_result(self):
+        self.root.write_text('a file is in the way')
+        self.slides['A'], self.videos['A'] = REFUSAL, NOT_VIDEO
+        self.assertEqual(self.prepare('p/A/')[0], WAIT)
+
+    def test_folder_images_skip_every_download(self):
+        for link in ('p/A/', 'reel/B/'):
+            with self.subTest(link):
+                code = link.split('/')[1]
+                self.screenshot(code)
+                result, calls = self.prepare(link)
+                self.assertEqual((result['kind'], result['assets']['slide_source'], calls),
+                                 ('partial', 'screenshots', []))
+
+    def test_receipt_is_reused_unless_a_refresh_is_requested(self):
+        self.slides['A'] = 'ready'
+        first, _ = self.prepare('p/A/')
+        self.screenshot('A', b'')
+        self.assertEqual(self.prepare('p/A/'), (first, []))
+        self.assertEqual(self.prepare('p/A/', refresh_requested=True), ({'kind': 'slides-not-synced'}, []))
+        Path(first['assets']['frames'][0]['path']).unlink()
+        self.assertEqual(self.prepare('p/A/'), ({'kind': 'local-assets-unavailable'}, []))
+
+    def test_clock_and_deadline_are_shared_with_the_video_path(self):
+        self.slides['A'], self.videos['A'] = REFUSAL, NOT_VIDEO
+        self.prepare('p/A/')
+        waits = [call.args[0] for call in self.sleep.call_args_list]
+        self.assertEqual(waits[0], 0)
+        self.assertTrue(2 < waits[1] <= 3)
+        adapter = self.adapter
+        self.assertEqual(adapter.slides.last_request, adapter.instagram.last_request)
+        adapter.slides.deadline = 0
+        adapter.resolve(self.capture('p/B/'))
+        self.assertEqual(adapter.slides.deadline, adapter.instagram.deadline)
+        self.assertGreater(adapter.slides.deadline, time.monotonic())
+
+    def test_refusal_lets_reels_continue_but_rate_limit_stops(self):
+        captures = [self.capture('p/A/'), self.capture('reel/R/', '2026-12-02T00:00:00Z')]
+        self.videos.update(A=LOGIN, R='ready')
+        for answer, kinds, unattempted in ((REFUSAL, ['carousel-fetch-unavailable', None], []),
+                                           ({'outcome': 'rate-limit'}, ['rate-limit'], ['instagram-R'])):
+            with self.subTest(answer):
+                self.slides['A'] = answer
+                manifest = self.run_batch(captures, p.new_cache())
+                self.assertEqual([entry['temporary_reason'] for entry in manifest['attempts']], kinds)
+                self.assertEqual((manifest['unattempted'], manifest['messages']), (unattempted, []))
+
+    def test_only_post_specific_failures_retire(self):
+        for kind in ('post-unavailable', 'carousel-not-readable'):
+            with self.subTest(kind):
+                self.slides[kind] = {'outcome': kind}
+                captures, cache = [self.capture(f'p/{kind}/')], p.new_cache()
+                outcomes = [self.run_batch(captures, cache)['attempts'][0]['outcome'] for _ in range(3)]
+                self.assertEqual(outcomes, [None, None, 'blocked'])
+                entry, = p.entries_by_source(cache).values()
+                self.assertEqual(entry['blocked_reason'], 'retrieval-failed')
+                self.assertIn(kind, entry['evidence'])
+                self.assertEqual(p.select_batch(captures, cache, self.now), [])
+        self.slides['refused'], self.videos['refused'] = REFUSAL, NOT_VIDEO
+        self.screenshot('empty', b'')
+        self.screenshot('huge')
+        with (self.root / '2026-12-01 huge' / 'IMG_1.PNG').open('r+b') as stream:
+            stream.truncate(p.SLIDE_BYTES + 1)
+        waiting = {'refused': 'carousel-fetch-unavailable', 'empty': 'slides-not-synced',
+                   'huge': 'screenshots-over-limit'}
+        self.assertEqual({'post-unavailable', 'carousel-not-readable', *waiting.values()}, p.SLIDE_WAITING)
+        for code, kind in waiting.items():
+            with self.subTest(kind):
+                captures, cache = [self.capture(f'p/{code}/')], p.new_cache()
+                for _ in range(4):
+                    entry, = self.run_batch(captures, cache)['attempts']
+                    self.assertEqual((entry['temporary_reason'], entry['outcome'], entry['ambiguous_failures']),
+                                     (kind, None, 0))
+                self.assertEqual(len(p.select_batch(captures, cache, self.now)), 1)
+
+    def test_waiting_carousels_take_turns(self):
+        captures = [self.capture(f'p/C{n:02d}/', f'2026-11-{n + 1:02d}T00:00:00Z') for n in range(12)]
+        for n in range(12):
+            self.slides[f'C{n:02d}'], self.videos[f'C{n:02d}'] = REFUSAL, NOT_VIDEO
+        cache = p.new_cache()
+
+        def order(extra=()):
+            return [c['source_id'].removeprefix('instagram-')
+                    for c in p.select_batch([*captures, *extra], cache, self.now)]
+
+        self.run_batch(captures, cache)
+        self.run_batch(captures, cache)
+        # Run two reached the two new saves first, then the eight oldest; C08 and C09 were left out.
+        self.assertEqual(order(), ['C08', 'C09', *(f'C{n:02d}' for n in range(8))])
+        self.run_batch(captures, cache)
+        self.assertEqual(order()[:2], ['C10', 'C11'])
+        new = self.capture('p/New/', '2026-12-19T00:00:00Z')
+        self.assertEqual(order([new])[:3], ['New', 'C10', 'C11'])
+
+    def test_waiting_reels_keep_their_saved_order(self):
+        captures = [self.capture(f'reel/R{n}/', f'2026-11-{n + 1:02d}T00:00:00Z') for n in range(3)]
+        self.videos.update({f'R{n}': 'ERROR: something else' for n in range(3)})
+        cache = p.new_cache()
+        self.run_batch(captures[1:], cache)
+        self.run_batch(captures, cache)
+        self.assertEqual([c['source_id'] for c in p.select_batch(captures, cache, self.now)],
+                         ['instagram-R0', 'instagram-R1', 'instagram-R2'])
+        self.assertFalse(any('last_attempt_at' in entry for entry in cache['urls'].values()))
+
+    def test_turns_compare_moments_not_text(self):
+        captures = [self.capture('p/A/'), self.capture('p/B/')]
+        cache = p.new_cache()
+        for capture, tried in zip(captures, ('2026-12-20T09:00:00+00:00', '2026-12-20T10:00:00+05:00')):
+            entry = p.initial_entry({**capture, 'source_id': p.source_id(capture['original_url'])})
+            p.save_entry(cache, {**entry, 'attempted': True, 'last_attempt_at': tried})
+        self.assertEqual([c['source_id'] for c in p.select_batch(captures, cache, self.now)],
+                         ['instagram-B', 'instagram-A'])
+
+    def test_turn_is_forgotten_when_the_save_stops_waiting(self):
+        captures = [self.capture('p/A/')]
+        self.slides['A'], self.videos['A'] = REFUSAL, NOT_VIDEO
+        cache = p.new_cache()
+        entry, = self.run_batch(captures, cache)['attempts']
+        self.assertEqual(entry['last_attempt_at'], self.now.isoformat())
+        reopened = copy.deepcopy(cache)
+        p.reopen_sources(reopened, {'instagram-A'})
+        self.slides['A'] = 'ready'
+        self.assertEqual(self.run_batch(captures, cache)['attempts'][0]['outcome'], 'ready')
+        for state in (reopened, cache):
+            self.assertNotIn('last_attempt_at', p.entries_by_source(state)['instagram-A'])
+
+    def test_existing_blocked_carousel_is_not_selected(self):
+        capture = self.capture('p/A/')
+        cache = p.new_cache()
+        entry = p.initial_entry({**capture, 'source_id': 'instagram-A'})
+        p.save_entry(cache, p.apply_result(entry, {'kind': 'blocked', 'blocked_reason': 'not-video',
+                                                   'evidence': 'Recorded before slides were supported.'}, 'old'))
+        self.assertEqual(p.select_batch([capture], cache, self.now), [])
+        p.reopen_sources(cache, {'instagram-A'})
+        self.assertEqual(len(p.select_batch([capture], cache, self.now)), 1)
 
 
 if __name__ == '__main__':
