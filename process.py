@@ -54,6 +54,9 @@ CHOICES = {
 # Only a decision in the owner's own words may change these on an existing note.
 DECISION_FIELDS = ('review', 'reference_only', 'acted_on', 'decision')
 DECISION_KEYS = {'choice', 'said', 'used_on'}
+# The two digest keys are leftovers that old bundles may still carry.
+BUNDLE_KEYS = {'notes', 'items', 'digest', 'digest_expected_sha256'}
+DECIDE_KEYS = {'decisions', 'items'}
 ITEM_KEYS = {'name', 'link', 'job', 'finding', 'checked_on', 'source_id', 'decision'}
 NAME_LIMIT = 100
 KNOWN_LIMIT = 60
@@ -1202,6 +1205,9 @@ def load_ledger(path: Path) -> tuple[dict, str | None]:
     try:
         text = path.read_text(encoding='utf-8')
     except FileNotFoundError:
+        # iCloud stands a hidden placeholder in for a file it has not downloaded.
+        if os.path.lexists(path.with_name(f'.{path.name}.icloud')):
+            raise InputError(f'{path.name} is not downloaded yet; let the vault finish syncing, then run again.')
         return new_ledger(), None
     except (OSError, UnicodeError) as exc:
         raise InputError(unreadable) from exc
@@ -2545,6 +2551,7 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, wor
 
     Preconditions for all notes are checked before writing any of them.
     """
+    check_keys(bundle, BUNDLE_KEYS, 'bundle')
     if bundle.get('digest'):
         raise InputError('The weekly digest was retired; remove "digest" from the bundle.')
     notes_dir = vault / 'notes'
@@ -2624,6 +2631,7 @@ def record_decisions(payload: dict, vault: Path, now: datetime) -> dict:
     """
     if not isinstance(payload, dict):
         raise InputError('Provide a nonempty list of decisions or items.')
+    check_keys(payload, DECIDE_KEYS, 'decide file')
     entries, items = payload.get('decisions', []), payload_items(payload)
     if (not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries)
             or not (entries or items)):

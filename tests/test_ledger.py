@@ -234,6 +234,29 @@ class LedgerTests(unittest.TestCase):
                                         **said('adopt', usedOn='2026-01-04')}]})
         self.assertEqual(self.snapshot(), before)
 
+    def test_unknown_top_level_keys_are_refused_before_any_write(self):
+        with self.assertRaisesRegex(p.InputError, 'itmes'):
+            p.publish_bundle({'notes': [self.note()], 'itmes': [tool()]}, self.vault, self.cache, NOW)
+        self.assertEqual(self.snapshot(), {})
+        self.publish()
+        before = self.snapshot()
+        choice = {'source_id': SID, 'expected_sha256': self.sha(), **said('adopt')}
+        for extra in ({'itmes': [tool()]}, {'notes': []}, {'digest': []}):
+            with self.assertRaisesRegex(p.InputError, next(iter(extra)), msg=extra):
+                self.decide({'decisions': [choice], **extra})
+            self.assertEqual(self.snapshot(), before)
+
+    def test_a_ledger_still_in_icloud_is_not_read_as_empty(self):
+        placeholder = self.vault / '.ledger.json.icloud'
+        placeholder.write_bytes(b'placeholder')
+        with self.assertRaisesRegex(p.InputError, 'sync'):
+            p.read_ledger(self.ledger_path)
+        with self.assertRaisesRegex(p.InputError, 'sync'):
+            self.publish(tool())
+        self.assertEqual((list(self.notes.glob('*.md')), self.ledger_path.exists()), ([], False))
+        placeholder.unlink()
+        self.assertEqual(p.read_ledger(self.ledger_path), p.new_ledger())
+
     def test_missing_source_id_is_named(self):
         note = self.note()
         del note['source_id']

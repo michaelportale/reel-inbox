@@ -56,7 +56,7 @@ When Michael asks about profile drift, or several explicit decisions establish a
 
 ## Ledger
 
-`ledger.json` in the vault holds one row per tool: what it does, what was found, the posts it came from and what the owner decided. Only `--publish` and `--decide` write it. Never edit it by hand. If a command reports it as unreadable, stop and tell the owner.
+`ledger.json` in the vault holds one row per tool: what it does, what was found, the posts it came from and what the owner decided. Only `--publish` and `--decide` write it. Never edit it by hand. If a command reports it as unreadable or not downloaded, stop and tell the owner.
 
 Each pending entry's `known_items` lists rows that its text names by link or whole name. It can miss a tool the text calls something else, and it stops at 60 rows. Before calling any tool new, look it up with `.venv/bin/python process.py --known "NAME OR LINK"`. To find rivals, ask for the job, such as `--known "code review"`.
 
