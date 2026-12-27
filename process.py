@@ -43,6 +43,16 @@ REFUSED = {'unsupported-url', 'unsupported-platform', 'unsafe-redirect', 'durati
 # Why an image post is still waiting; the owner can usually help by adding screenshots.
 SLIDE_WAITING = {'carousel-fetch-unavailable', 'carousel-fetch-skipped', 'post-unavailable',
                  'carousel-not-readable', 'slides-not-synced', 'screenshots-over-limit', 'slide-images-unreadable'}
+# What the owner can say about a save, and what each choice sets in its note.
+CHOICES = {
+    'decline': {'review': 'skip', 'reference_only': False},
+    'later': {'review': 'later', 'reference_only': False},
+    'reference': {'review': 'keep', 'reference_only': True},
+    'trial': {'review': 'keep', 'reference_only': False},
+    'adopt': {'review': 'keep', 'reference_only': False},
+}
+# Only a decision in the owner's own words may change these on an existing note.
+DECISION_FIELDS = ('review', 'reference_only', 'acted_on', 'decision')
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
 MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'unknown'}
 SLIDE_LIMIT = 20
@@ -186,6 +196,47 @@ def timestamp(value: str) -> datetime:
         return parsed
     except (ValueError, AttributeError) as exc:
         raise InputError('Use an absolute ISO timestamp with timezone.') from exc
+
+
+def real_day(value: object) -> str:
+    from datetime import date
+    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+        raise InputError('Use an absolute YYYY-MM-DD date.')
+    try:
+        date.fromisoformat(value)
+    except ValueError as exc:
+        raise InputError('Use an absolute YYYY-MM-DD date.') from exc
+    return value
+
+
+def check_choice(decision: object) -> None:
+    if not isinstance(decision, dict):
+        raise InputError('A decision must be a mapping.')
+    if not isinstance(decision.get('choice'), str) or decision['choice'] not in CHOICES:
+        raise InputError('Decision choice must be one of: ' + ', '.join(CHOICES) + '.')
+    if not isinstance(decision.get('said'), str) or not decision['said'].strip():
+        raise InputError("A decision needs the owner's own words in said.")
+
+
+def checked_decision(raw: dict, now: datetime) -> dict:
+    """Turn a spoken choice into the record kept in the note."""
+    from zoneinfo import ZoneInfo
+    check_choice(raw)
+    decision = {'choice': raw['choice'], 'said': raw['said'].strip(),
+                'decided_on': now.astimezone(ZoneInfo('America/New_York')).date().isoformat()}
+    if raw.get('used_on') is not None:
+        decision['used_on'] = real_day(raw['used_on'])
+        if decision['used_on'] > decision['decided_on']:
+            raise InputError('used_on cannot be in the future.')
+    return decision
+
+
+def apply_decision(metadata: dict, decision: dict) -> dict:
+    result = {**copy.deepcopy(metadata), **CHOICES[decision['choice']], 'decision': dict(decision)}
+    # Saying nothing about use must not erase an earlier date.
+    if decision.get('used_on'):
+        result['acted_on'] = decision['used_on']
+    return result
 
 
 def url_hash(url: str) -> str:
@@ -748,7 +799,8 @@ def parse_note(text: str) -> dict:
         return result
 
     UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
-    parts = text.split('---\n', 2)
+    # Whole lines only: the owner's quoted words may contain three dashes.
+    parts = re.split(r'^---\n', text, maxsplit=2, flags=re.MULTILINE)
     if len(parts) != 3 or parts[0] != '':
         raise InputError('Note must start with YAML frontmatter delimited by --- lines.')
     try:
@@ -760,6 +812,15 @@ def parse_note(text: str) -> dict:
     for field in ('saved_at', 'first_published_at', 'processed_at', 'acted_on'):
         if isinstance(metadata.get(field), (datetime, date)):
             metadata[field] = metadata[field].isoformat()
+    if 'decision' in metadata:
+        decision = metadata['decision']
+        check_choice(decision)
+        for field in ('decided_on', 'used_on'):
+            if isinstance(decision.get(field), (datetime, date)):
+                decision[field] = decision[field].isoformat()
+        real_day(decision.get('decided_on'))
+        if decision.get('used_on') is not None:
+            real_day(decision['used_on'])
     required = {'source_id', 'source_url', 'saved_at', 'processed_at', 'status',
                 'blocked_reason', 'review', 'acted_on', 'reference_only', 'digest_weeks'}
     if required - metadata.keys():
@@ -1146,19 +1207,21 @@ def sections_preserved(old: str, new: str) -> bool:
         for name, text in before.items())
 
 
-def safe_write_note(path: Path, text: str, expected_text: str | None) -> None:
+def safe_write_note(path: Path, text: str, expected_text: str | None, *, decision: dict | None = None) -> None:
     """Reject observed conflicts; this is not an iCloud transaction guarantee.
 
     Caller must show the proposed change/summary before updating a user note.
-    Existing human-owned data is immutable through this agent write helper.
+    Existing human-owned data is immutable through this agent write helper,
+    apart from what a decision from the owner sets.
     """
     proposed = parse_note(text)
     if expected_text is not None:
         previous = parse_note(expected_text)
         old, new = previous['metadata'], proposed['metadata']
         agent_fields = {'processed_at', 'status', 'blocked_reason', 'digest_weeks', 'source_urls', 'preparation_run_id'} | MEDIA_FIELDS
-        for field, value in old.items():
-            if field not in agent_fields and new.get(field) != value:
+        allowed = apply_decision(old, decision) if decision else old
+        for field in dict.fromkeys([*old, *DECISION_FIELDS]):
+            if field not in agent_fields and new.get(field) != allowed.get(field):
                 raise ConflictError(f'Would alter preserved note field: {field}.')
         if not set(old['digest_weeks']).issubset(new['digest_weeks']):
             raise ConflictError('Would erase digest history.')
@@ -2302,6 +2365,8 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, captur
     requested = bundle.get('digest', [])
     if len(requested) > 3 or len({d['source_id'] for d in requested}) != len(requested):
         raise InputError('Digest must contain at most three distinct sources.')
+    decisions = {item['source_id']: checked_decision(item['decision'], now)
+                 for item in bundle.get('notes', []) if item.get('decision') is not None}
     entries = entries_by_source(cache)
     documents, writes = {}, {}
     for path in notes_dir.glob('*.md'):
@@ -2335,6 +2400,8 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, captur
                         blocked_reason=entry.get('blocked_reason'), preparation_run_id=entry['preparation_run_id'])
         merge_media_metadata(metadata, entry)
         metadata['source_urls'] = list(dict.fromkeys(metadata.get('source_urls', [metadata['source_url']]) + entry['source_urls']))
+        if sid in decisions:
+            metadata = apply_decision(metadata, decisions[sid])
         text = render_note(metadata, item['title'], item, before)
         document = parse_note(text)
         writes[sid] = (path, before, text)
@@ -2359,8 +2426,8 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, captur
     if not requested:
         lines += ['No new recommendations in this digest.', '']
     lines += digest_status(documents, week, captures, cache)
-    for path, before, after in writes.values():
-        safe_write_note(path, after, before)
+    for sid, (path, before, after) in writes.items():
+        safe_write_note(path, after, before, decision=decisions.get(sid))
     # Re-check the digest after note writes. On conflict, preserve it; week updates
     # are idempotent and a later agent can regenerate without another appearance.
     checked_existing(digest_path, bundle.get('digest_expected_sha256'))
@@ -2373,6 +2440,44 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, captur
     return {'notes_written': len(writes), 'digest_items': len(requested), 'week': week}
 
 
+def record_decisions(payload: dict, vault: Path, now: datetime) -> dict:
+    """Record the owner's choices on published notes, leaving each body as it is.
+
+    Every decision and note hash is checked before the first write.
+    """
+    import yaml
+    items = payload.get('decisions') if isinstance(payload, dict) else None
+    if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
+        raise InputError('Provide a nonempty list of decisions.')
+    decisions = [checked_decision(item, now) for item in items]
+    notes_dir = vault / 'notes'
+    documents = {}
+    for path in notes_dir.glob('*.md'):
+        document = read_note(path)
+        sid = document['metadata']['source_id']
+        if sid in documents:
+            raise ConflictError(f'Multiple notes for {sid}; leave them intact and reconcile manually.')
+        documents[sid] = (path, document)
+    writes = {}
+    for item, decision in zip(items, decisions):
+        sid = item['source_id']
+        if sid in writes:
+            raise InputError(f'Two decisions for {sid}; record one.')
+        if sid not in documents:
+            raise InputError(f'No note for {sid}.')
+        path, document = documents[sid]
+        if path.resolve().parent != notes_dir.resolve():
+            raise ConflictError('Note destination is outside the configured notes directory.')
+        before = checked_existing(path, item.get('expected_sha256'))
+        metadata = apply_decision(document['metadata'], decision)
+        text = '---\n' + yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True) + '---\n' + document['body']
+        parse_note(text)
+        writes[sid] = (path, text, before, decision)
+    for path, text, before, decision in writes.values():
+        safe_write_note(path, text, before, decision=decision)
+    return {'decisions_recorded': len(writes)}
+
+
 def main(argv: list[str] | None = None) -> int:
     import sys
     from uuid import uuid4
@@ -2383,6 +2488,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--work-dir', type=Path, default=Path(__file__).resolve().parent / '.work')
     parser.add_argument('--config', type=Path, help='Local JSON with absolute vault and model paths; defaults to WORK/config.json.')
     parser.add_argument('--publish', type=Path, help='Publish an agent-reviewed JSON bundle with note/digest preconditions.')
+    parser.add_argument('--decide', type=Path, help="Record the owner's decisions on published notes from a JSON file.")
     parser.add_argument('--transcribe', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--fetch-slides', metavar='CODE', help=argparse.SUPPRESS)
     parser.add_argument('--model', type=Path, help=argparse.SUPPRESS)
@@ -2391,8 +2497,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     # An empty code is still a request for the worker, not for a full run.
     fetching = args.fetch_slides is not None
-    if sum(bool(mode) for mode in (args.preview, args.publish, args.transcribe, fetching)) > 1:
-        parser.error('--preview, --publish, --transcribe and --fetch-slides are mutually exclusive.')
+    if sum(bool(mode) for mode in (args.preview, args.publish, args.decide, args.transcribe, fetching)) > 1:
+        parser.error('--preview, --publish, --decide, --transcribe and --fetch-slides are mutually exclusive.')
+    if args.decide and args.reopen:
+        parser.error('--decide cannot be combined with --reopen.')
     if args.preview and (not args.inbox or not args.notes):
         parser.error('--preview requires --inbox and --notes; no vault path is assumed.')
     try:
@@ -2418,7 +2526,8 @@ def main(argv: list[str] | None = None) -> int:
             if not config_path.is_file():
                 raise InputError('Live retrieval is not enabled without local configuration; see docs/setup.md.')
             config = json.loads(config_path.read_text())
-            vault, model = Path(config['vault']), Path(config['model'])
+            # Recording a decision transcribes nothing, so it needs no model.
+            vault, model = Path(config['vault']), None if args.decide else Path(config['model'])
             provider = config.get('agent_provider')
             if provider is not None and (not isinstance(provider, str) or not provider.strip()):
                 raise InputError('agent_provider must be a nonempty name, or omitted.')
@@ -2426,13 +2535,14 @@ def main(argv: list[str] | None = None) -> int:
             provider_line = ('Transcripts, OCR text and verification frames read by the triage agent are sent to '
                              + (provider.strip() if provider else "the reviewing agent's provider "
                                 '(set agent_provider in config.json to name it)') + '.')
-            if not vault.is_absolute() or not vault.is_dir() or not model.is_absolute():
+            if not vault.is_absolute() or not vault.is_dir() or (model and not model.is_absolute()):
                 raise InputError('Configure absolute, verified vault and model paths.')
-            if not (model / 'config.json').is_file() or not any((model / f).is_file() for f in ('weights.safetensors', 'weights.npz')):
+            if model and (not (model / 'config.json').is_file() or not any((model / f).is_file() for f in ('weights.safetensors', 'weights.npz'))):
                 raise InputError('Turbo model unavailable; restore the configured local model. No automatic download.')
             args.inbox, args.notes = vault / 'inbox.md', vault / 'notes'
             read_snapshot(args.inbox)  # Do not create lookalike vaults on sync failure.
-            args.notes.mkdir(exist_ok=True)
+            if not args.decide:
+                args.notes.mkdir(exist_ok=True)
         args.work_dir.mkdir(parents=True, exist_ok=True)
         with run_lock(args.work_dir / 'process.lock'):
             captures = read_snapshot(args.inbox)
@@ -2441,6 +2551,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.reopen:
                 reopen_sources(state, set(args.reopen))
             now = datetime.now(timezone.utc)
+            if args.decide:
+                recorded = record_decisions(json.loads(args.decide.read_text()), vault, now)
+                print(json.dumps({'mode': 'decided', **recorded}, indent=2))
+                return 0
             from zoneinfo import ZoneInfo
             week = iso_week(now.astimezone(ZoneInfo('America/New_York')))
             if args.publish:

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-27 - Decisions in the write-up
+- Why: recording a choice meant opening a note and filling in fields. The owner now says it in chat and the publisher writes it down.
+- A bundle note can carry a `decision`, and `process.py --decide FILE` records one on a published note without changing its text. Each keeps the owner's words and the date.
+- Choices are `decline`, `later`, `reference`, `trial` and `adopt`. They set `review` and `reference_only`; `used_on` sets `acted_on`.
+- Without a decision, a publish still cannot change those fields. Saves the owner did not mention stay undecided.
+- The end of the frontmatter is now a line that is exactly `---`, so quoted words containing dashes cannot cut it short.
+- Checked with synthetic tests only. Not tried on the real vault.
+
 ## 2026-12-27 - Deferred carousel edge cases
 - Why: six narrow problems were left open when carousel support landed (issues 16 to 21). Each was reproduced with a failing test first.
 - Share links: a `/share/` link to a carousel is now read when yt-dlp can tell which post it leads to, and a share save that closed as `instagram-POST_ID` can be reopened. A link that gives no post ID still closes as `not-video`. Not tried with a real share link.

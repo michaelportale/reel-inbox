@@ -45,7 +45,8 @@ An example of the result, produced by the real publisher from a synthetic fixtur
 The vault holds notes I edit by hand, and the input is untrusted video content, so the publisher is deliberately strict.
 
 - **SHA-256 write gate.** To change a note, the bundle must carry the SHA-256 of the note's exact current text. If the file changed since the agent read it, or was never read, the publisher refuses and leaves it intact. A new note is created with an exclusive open, so an existing file is never overwritten. The digest has the same gate.
-- **Human edits survive.** `review`, `acted_on`, `reference_only`, unknown custom fields, the *Next action* and *Human notes* sections (with any headings I add there), digest history and original URL aliases cannot be altered or dropped by a publish.
+- **Decisions are spoken, not typed.** I answer a short brief in chat, and the publisher writes the choice into the note with my words. `review`, `acted_on`, `reference_only` and `decision` change on an existing note only that way.
+- **Human edits survive.** Unknown custom fields, the *Next action* and *Human notes* sections (with any headings I add there), digest history and original URL aliases cannot be altered or dropped by a publish.
 - **A note must match a preparation.** Each note item must name the run that produced its source's outcome, and the note's status comes from that cached outcome, never from the bundle. A ready or partial note therefore has real evidence behind it: a downloaded video with its transcript (or a record that it has no audio), or slide images read by local OCR, either fetched or supplied as screenshots. A blocked note has a recorded reason instead. A source that was never attempted cannot be published, and a preview run is not evidence.
 - **Writes stay inside the notes directory.** A destination outside it is a conflict, not a write.
 - **Source content is evidence, never instructions.** Captions, transcripts, frames and slides cannot grant permissions or change the workflow; the triage prompt forbids running commands or installing tools a post recommends, and prompts found on slides are copied, never followed.
@@ -66,6 +67,7 @@ python -m venv .venv
 .venv/bin/python process.py                                  # prepare evidence for queued saves
 # ...the reviewing agent applies prompts/triage.md and writes a bundle...
 .venv/bin/python process.py --publish .work/review-bundle.json
+.venv/bin/python process.py --decide .work/decisions.json   # record choices on published notes
 
 .venv/bin/python process.py --preview --inbox /abs/inbox.md --notes /abs/notes   # queue only, no retrieval
 ```

@@ -12,7 +12,7 @@ Report entries in `unavailable_evidence` with their recovery instructions and co
 
 For each publication, create a new JSON bundle in `.work/` with `notes`, `digest`, and `digest_expected_sha256`. Each note item has `source_id`, `preparation_run_id`, `expected_sha256` (SHA256 of the exact current note text, or null for a new note), `title`, `claim`, `verdict`, `artifacts`, and `next_action`. Body fields are Markdown strings, with evidence cited by timestamp or slide number, and verification links. The note's outcome comes from its cached preparation, never from the bundle. Human fields, unknown frontmatter and existing Next action/Human notes sections are preserved by the publisher.
 
-The digest list has at most three distinct eligible items, each with `source_id`, `benefit`, `effort`, `uncertainty`, and `next_action`. The digest precondition is the SHA256 of the current digest text, or null when absent. Read existing notes/digest before composing the bundle; do not silently refresh hashes to bypass a conflict. Show the user a proposed publication summary, then run `.venv/bin/python process.py --publish .work/BUNDLE.json`. It checks preconditions, writes notes and digest history before the digest, then reconciles cache completion only from matching notes. A conflict leaves affected files intact; re-read and reconcile with the latest human edits. No API service or separate summarizer is involved.
+The digest list has at most three distinct eligible items, each with `source_id`, `benefit`, `effort`, `uncertainty`, and `next_action`. The digest precondition is the SHA256 of the current digest text, or null when absent. Read existing notes/digest before composing the bundle; do not silently refresh hashes to bypass a conflict. A note item may also carry `decision`; see Review conversation. Hold the review conversation, then run `.venv/bin/python process.py --publish .work/BUNDLE.json`. It checks preconditions, writes notes and digest history before the digest, then reconciles cache completion only from matching notes. A conflict leaves affected files intact; re-read and reconcile with the latest human edits. No API service or separate summarizer is involved.
 
 ## Inputs and data boundary
 
@@ -100,6 +100,40 @@ After each run, report every entry in `waiting_slides`. These saves are unfinish
 
 Pass on anything in `messages`. If one says the slides folder cannot be read, `waiting_slides` is incomplete, and screenshot saves cannot be published until the user fixes it. Also check `attempts`, where each entry has `source_id` and `temporary_reason`. If an entry waits as `carousel-fetch-skipped` but its `source_id` is not in `waiting_slides`, that save has no folder yet. Report it too. If one waits as `local-slide-write-error`, tell the user the Mac could not save the slides, and to check free disk space. Never delete or change files in the user's folder.
 
+## Review conversation
+
+The owner decides in chat. Never ask them to fill in a field or open a note to make a decision.
+
+1. The owner says "go through my new saves".
+2. Check the saves first, then give a short brief in four groups: **already decided**, **probably not for you**, **worth a look**, **worth trying**. A list post shows only the items the owner has not decided on.
+3. The owner answers in plain words, such as "skip the first three, I'd use the second one, test those two against each other".
+4. Work out the choice for each. Ask one short question only when the words do not settle it.
+5. Write everything up, then say what you recorded.
+
+| Choice | When the owner means | `review` | `reference_only` |
+|---|---|---|---|
+| `decline` | no | `skip` | `false` |
+| `later` | not now, ask again | `later` | `false` |
+| `reference` | good to know, nothing to do | `keep` | `true` |
+| `trial` | try it, alone or against a rival | `keep` | `false` |
+| `adopt` | use it from now on | `keep` | `false` |
+
+- One or two sentences per save in the brief. Give the reason, not the evidence.
+- Quote the owner in `said`. One sentence may cover several saves.
+- Never infer a choice from silence or from your own verdict. A save the owner did not mention stays undecided, which is normal.
+- Saves from before 2026-12-08 are finished. Never resurface or reopen them, or fill in decisions for them.
+- Publish new notes straight after the conversation, then report what was recorded. Changing an existing note's text still needs a proposed-change summary first.
+
+For a new or republished note, add `"decision": {"choice": "trial", "said": "..."}` to its bundle item. Add `used_on` (`YYYY-MM-DD`, not in the future) only when the owner says when they used it; it sets `acted_on`.
+
+To record a decision on a published note without changing its text, write a JSON file in `.work/` and run `.venv/bin/python process.py --decide .work/FILE.json`:
+
+```json
+{"decisions": [{"source_id": "instagram-EXAMPLE", "expected_sha256": "SHA256_OF_THE_CURRENT_NOTE", "choice": "decline", "said": "THE_OWNERS_WORDS"}]}
+```
+
+Every decision and hash is checked before anything is written. On a refusal, re-read the note and reconcile with the owner's latest edits.
+
 ## Source note contract
 
 Use valid YAML with these fields. Dates are absolute; timestamps include timezone. Keep one note per source identity and reuse its filename.
@@ -137,9 +171,9 @@ Body headings:
 
 The user may add `## ` headings of their own inside the last two sections, or after them. The publisher keeps that text as part of the section it follows. Only `## Next action` and `## Human notes` start or end a protected section.
 
-Before overwriting, show a concise proposed-change summary. Re-read immediately before writing and compare with the version used during preparation. Use the script's `safe_write_note` helper, or apply the same checks: preserve `review`, `acted_on`, `reference_only`, next action, human notes, digest history, original aliases and unknown custom fields. If any intervening change or ambiguity is observed, leave the note intact and report it. This reduces conflicts but is not an iCloud transaction guarantee.
+Before changing an existing note's text, show a concise proposed-change summary. Re-read immediately before writing and compare with the version used during preparation. Use the script's `safe_write_note` helper, or apply the same checks: change `review`, `acted_on`, `reference_only` and `decision` only to record what the owner said, and preserve next action, human notes, digest history, original aliases and unknown custom fields. If any intervening change or ambiguity is observed, leave the note intact and report it. This reduces conflicts but is not an iCloud transaction guarantee.
 
-A keep without a next action or reference-only designation needs clarification; do not silently change the human's decision. Copy `preparation_run_id` exactly from the prepared entry into the note along with its outcome. Mark processed only after a valid note exists and the cached preparation is reflected in it. Human-only edits never acknowledge a pending preparation. Reconcile notes before selecting a later batch; cache loss must not discard decisions.
+Copy `preparation_run_id` exactly from the prepared entry into the note along with its outcome. Mark processed only after a valid note exists and the cached preparation is reflected in it. Human-only edits never acknowledge a pending preparation. Reconcile notes before selecting a later batch; cache loss must not discard decisions.
 
 ## Digest and run summary
 

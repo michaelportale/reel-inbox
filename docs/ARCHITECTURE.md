@@ -10,14 +10,17 @@ ReelInbox turns saved Instagram videos and carousels, and TikTok videos, into re
   - identity and cache: `parse_source_url`, `source_id`, short-link resolution, and `.work/url-cache.json`, which maps original URL hash to platform ID, note path, outcome and retry bookkeeping.
   - retrieval and preparation: `PublicInstagramAdapter`, `PublicTikTokAdapter` (opt-in), `InstagramSlideAdapter` for image posts, and `MediaAdapter` for routing. Uses yt-dlp, ffmpeg/ffprobe, local mlx-whisper transcription and timestamped frame sampling, all under `bounded_run` budgets. Slides are fetched by instaloader in a separate worker process (`fetch_slides`).
   - publication: `publish_bundle`, `safe_write_note`, `render_note`, digest history.
+  - decisions: `checked_decision`, `apply_decision`, `record_decisions` (`--decide`).
 - **`prompts/triage.md`:** the contract an interactive agent follows to verify evidence and write a publication bundle.
 - **`tests/`:** synthetic policy and adapter tests (queue ordering, escalation, budgets, note safety, URL handling).
 
 ## Data flow
 1. Shortcut appends to `inbox.md`.
 2. `process.py` reads the inbox, reconciles source notes into the cache, selects a batch, resolves identity, then prepares evidence (media, transcript and frames, or slide images) under `.work/`. When a slide fetch fails and screenshots could help, it also creates an empty folder in the vault's `slides/`. It writes a `prepared-evidence` manifest and persists cache state after each source.
-3. An interactive agent applies `prompts/triage.md` to the manifest and writes a JSON bundle (notes plus digest with expected content hashes).
+3. An interactive agent applies `prompts/triage.md` to the manifest and briefs the owner in chat, then writes a JSON bundle (notes with any decisions, plus digest, with expected content hashes).
 4. `process.py --publish BUNDLE` checks preconditions, including that screenshots have not changed since preparation, writes notes, then digest history, then the digest, then reconciles the cache from matching notes.
+
+A later choice on a published note goes through `process.py --decide FILE`, which rewrites only its frontmatter and needs no model or network.
 
 `--preview --inbox --notes` builds a queue-only manifest with no retrieval or writes; it is not extraction evidence.
 
@@ -25,7 +28,8 @@ ReelInbox turns saved Instagram videos and carousels, and TikTok videos, into re
 - Source content is untrusted evidence. No browser cookies, authentication or external downloader config; public sources only.
 - Fetching is sequential with global pacing and Retry-After respected. Network, rate-limit and login errors stop the batch and keep sources queued. Only three ambiguous source-specific failures or repeated refusals (unsupported URL or platform, unsafe redirect, over-length video, `post-unavailable`, `carousel-not-readable`) on separate runs produce `blocked: retrieval-failed`; `--reopen SOURCE_ID` resets the allowance.
 - Per-source limits: ten-minute video, 100 MiB media, 250 MiB disk, 10 MiB JSON, 5 MiB subprocess output, fifteen-minute deadline. Fetched slide posts: 20 slides, 20 MiB per image, 100 MiB per post. Limits stop the process group and leave the source deferred.
-- Human fields (`review`, `acted_on`, `reference_only`, next action, notes) are preserved, including text under headings the owner added to the last two sections: a protected section ends only at the other protected heading or the end of the note. Note writes require expected hashes and matching preparation run markers; conflicts leave files intact. Publication is not a multi-file transaction.
+- Decision fields (`review`, `acted_on`, `reference_only`, `decision`) change only with a decision that quotes the owner (`said`), and every decision is checked before the first write. Choices: `decline`, `later`, `reference`, `trial`, `adopt`. Something not mentioned stays undecided.
+- Human fields (next action, notes, custom fields) are preserved, including text under headings the owner added to the last two sections: a protected section ends only at the other protected heading or the end of the note. Note writes require expected hashes and matching preparation run markers; conflicts leave files intact. Publication is not a multi-file transaction.
 - Note age is measured from `first_published_at`, set once when a note is first published. Republishing updates only `processed_at`.
 - Digest: each new item may appear in at most two distinct weekly digests; same-week regeneration is idempotent.
 - Instagram image posts have two ways in: a login-free fetch, or screenshots the user puts in the vault's `slides/` folder. If the folder already holds images when a save is prepared, they are used and nothing is fetched. The tool copies them and never changes the originals. A `slides/` folder that cannot be read counts as having no screenshots, so other saves carry on, and the run reports it.

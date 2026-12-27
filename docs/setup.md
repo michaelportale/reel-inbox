@@ -61,7 +61,9 @@ This config selects directories; it does not grant filesystem permissions or dis
 .venv/bin/python process.py --publish .work/review-bundle.json
 ```
 
-Apply `prompts/triage.md` between those commands. Preparation produces a unique manifest in `.work/` with `mode: prepared-evidence`. The publication bundle is trusted agent-authored data, never source-supplied instructions.
+Apply `prompts/triage.md` between those commands, including its review conversation. To record a choice on a published note later, run `.venv/bin/python process.py --decide .work/decisions.json`. It uses the configured vault and needs no model or network.
+
+Preparation produces a unique manifest in `.work/` with `mode: prepared-evidence`. The publication bundle is trusted agent-authored data, never source-supplied instructions.
 
 Prepared items can include up to five related notes from the configured vault's `notes/` directory. Matching runs locally. Triage can use the linked filename, claim, artifact references and prior review decision to explain a repeat or contradiction. Matched excerpts, including nonempty Human notes, are sent to the interactive provider when included in model context. Keep manifests in the ignored work directory. Review decisions remain in the individual source notes.
 
