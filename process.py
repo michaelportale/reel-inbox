@@ -42,7 +42,7 @@ REFUSED = {'unsupported-url', 'unsupported-platform', 'unsafe-redirect', 'durati
            'post-unavailable', 'carousel-not-readable'}
 # Why an image post is still waiting; the owner can usually help by adding screenshots.
 SLIDE_WAITING = {'carousel-fetch-unavailable', 'carousel-fetch-skipped', 'post-unavailable',
-                 'carousel-not-readable', 'slides-not-synced', 'screenshots-over-limit'}
+                 'carousel-not-readable', 'slides-not-synced', 'screenshots-over-limit', 'slide-images-unreadable'}
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
 MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'unknown'}
 SLIDE_LIMIT = 20
@@ -54,7 +54,7 @@ SOURCE_BYTES = 250 * 1024**2
 SF_DATALESS = 0x40000000
 # What the fetch worker may report besides a fetched or video post.
 SLIDE_FAILURES = {'rate-limit', 'network', 'timeout', 'post-unavailable', 'carousel-fetch-unavailable',
-                  'carousel-not-readable', 'identity-conflict'}
+                  'carousel-not-readable', 'identity-conflict', 'local-slide-write-error', 'local-fetch-setup-error'}
 
 
 class InputError(ValueError):
@@ -67,6 +67,10 @@ class ConflictError(InputError):
 
 class VisionSetupError(InputError):
     """The trusted, local image-text helper is unavailable."""
+
+
+class UnreadableImages(VisionSetupError):
+    """The helper ran, but could not read a single image."""
 
 
 class BudgetExceeded(InputError):
@@ -339,6 +343,20 @@ def image_extension(data: bytes) -> str | None:
     return None
 
 
+def version_numbers(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r'\d+', version))
+
+
+def pinned_instaloader() -> tuple[int, ...]:
+    """The version requirements.txt asks for, or () when that cannot be told."""
+    try:
+        requirements = Path(__file__).resolve().with_name('requirements.txt').read_text(encoding='utf-8')
+    except (OSError, UnicodeError):
+        return ()
+    match = re.search(r'^instaloader==(\S+)', requirements, re.MULTILINE)
+    return version_numbers(match[1]) if match else ()
+
+
 def fetch_slides(code: str, directory: Path) -> dict:
     """Download one public post's images with no login. Runs only in its own worker process.
 
@@ -346,6 +364,9 @@ def fetch_slides(code: str, directory: Path) -> dict:
     """
     import instaloader
     import requests
+    # Instagram's answers to an outdated client look like refusals, so do not ask with one.
+    if version_numbers(instaloader.__version__) < pinned_instaloader():
+        return {'outcome': 'local-fetch-setup-error'}
     original = requests.Session.request
     received = 0
     last = -math.inf
@@ -421,8 +442,11 @@ def fetch_slides(code: str, directory: Path) -> dict:
             if extension is None:
                 return {'outcome': 'carousel-fetch-unavailable'}
             name = f'slide-{number:02d}.{extension}'
-            with (directory / name).open('xb') as handle:
-                handle.write(data)
+            try:
+                with (directory / name).open('xb') as handle:
+                    handle.write(data)
+            except OSError:
+                return {'outcome': 'local-slide-write-error'}
             slides.append({'slide': number, 'kind': 'image', 'file': name})
         return {'outcome': 'fetched', 'shortcode': code, 'caption': post.caption or '',
                 'expected': len(media), 'slides': slides}
@@ -484,6 +508,11 @@ def entries_by_source(cache: dict) -> dict:
     return grouped
 
 
+def capture_source_id(capture: dict, cache: dict) -> str:
+    url = capture['original_url']
+    return cache['urls'].get(url_hash(url), {}).get('source_id') or source_id(url)
+
+
 def select_batch(captures: list[dict], cache: dict, now: datetime) -> list[dict]:
     if cache.get('retry_after') and timestamp(cache['retry_after']) > now:
         return []
@@ -491,8 +520,7 @@ def select_batch(captures: list[dict], cache: dict, now: datetime) -> list[dict]
     groups = {}
     for capture in sorted(captures, key=lambda c: timestamp(c['saved_at'])):
         url = capture['original_url']
-        cached = cache['urls'].get(url_hash(url), {})
-        sid = cached.get('source_id', source_id(url))
+        sid = capture_source_id(capture, cache)
         group = groups.setdefault(sid, {**capture, 'source_id': sid, 'source_urls': []})
         if url not in group['source_urls']:
             group['source_urls'].append(url)
@@ -617,7 +645,7 @@ def apply_result(entry: dict, result: dict, run_id: str) -> dict:
     return entry
 
 
-def reopen_sources(cache: dict, source_ids: set[str]) -> None:
+def reopen_sources(cache: dict, source_ids: set[str], *, reason: str | None = None) -> None:
     known = entries_by_source(cache)
     missing = source_ids - known.keys()
     if missing:
@@ -625,7 +653,7 @@ def reopen_sources(cache: dict, source_ids: set[str]) -> None:
     for sid in source_ids:
         entry = copy.deepcopy(known[sid])
         entry.update(outcome=None, blocked_reason=None, ambiguous_failures=0,
-                     last_counted_run_id=None, retry_after=None, temporary_reason=None,
+                     last_counted_run_id=None, retry_after=None, temporary_reason=reason,
                      processed=False, refresh_requested=True, assets={})
         entry.pop('last_attempt_at', None)
         # Retain attempted priority and note path, even for an explicitly reopened item.
@@ -678,11 +706,15 @@ def run_batch(selected: list[dict], fetch: Callable, cache: dict, run_id: str,
             result = resolution
         seen.add(sid)
         entry = apply_result(entry, result, run_id)
+        if result.get('screenshots_wanted'):
+            entry['screenshots_wanted'] = True
         # Unfinished slide saves take turns, so ten failing ones cannot hold every batch slot. A rate limit
         # or lost network says nothing about the save, so it keeps the place it had.
+        # A save that has taken a turn keeps taking them, even when a later run never gets as far as its slides.
         if entry.get('outcome') in TERMINAL:
             entry.pop('last_attempt_at', None)
-        elif result.get('slide_attempt') and result['kind'] not in {'rate-limit', 'network'}:
+            entry.pop('screenshots_wanted', None)
+        elif result.get('slide_attempt', 'last_attempt_at' in entry) and result['kind'] not in {'rate-limit', 'network'}:
             entry['last_attempt_at'] = (now or datetime.now(timezone.utc)).isoformat()
         save_entry(cache, entry)
         if result['kind'] == 'rate-limit' and result.get('retry_after'):
@@ -1106,6 +1138,14 @@ def human_sections(body: str) -> dict:
     return sections
 
 
+def sections_preserved(old: str, new: str) -> bool:
+    """Compare owner sections, allowing only the line ending a last section needs once another follows it."""
+    before, after = human_sections(old), human_sections(new)
+    return before.keys() == after.keys() and all(
+        after[name] == text or (not text.endswith('\n') and after[name] == text + '\n')
+        for name, text in before.items())
+
+
 def safe_write_note(path: Path, text: str, expected_text: str | None) -> None:
     """Reject observed conflicts; this is not an iCloud transaction guarantee.
 
@@ -1129,7 +1169,7 @@ def safe_write_note(path: Path, text: str, expected_text: str | None) -> None:
                 raise ConflictError('Would alter confirmed media kind.')
         if not set(old.get('source_urls', [old['source_url']])).issubset(new.get('source_urls', [new['source_url']])):
             raise ConflictError('Would erase original URL aliases.')
-        if human_sections(previous['body']) != human_sections(proposed['body']):
+        if not sections_preserved(previous['body'], proposed['body']):
             raise ConflictError('Would alter next action or human notes.')
         # Re-read immediately before the write, after validation.
         if not path.exists() or path.read_text(encoding='utf-8') != expected_text:
@@ -1201,7 +1241,7 @@ def summarize(captures: list[dict], cache: dict) -> dict:
     source_ids = set(sources)
     waiting = {}
     for c in captures:
-        sid = cache['urls'].get(url_hash(c['original_url']), {}).get('source_id', source_id(c['original_url']))
+        sid = capture_source_id(c, cache)
         source_ids.add(sid)
         e = sources.get(sid, {})
         if e.get('outcome') not in TERMINAL:
@@ -1407,7 +1447,7 @@ def read_frames(frames: list[dict], directory: Path, deadline: float, caption: s
     atomic_write(path, payload)
     check_source_budget(directory, deadline=deadline)
     if all(item.get('error') for item in report['frames']):
-        raise VisionSetupError('Vision could not read any extracted frame; see docs/setup.md.')
+        raise UnreadableImages('Vision could not read any extracted frame; see docs/setup.md.')
     return path
 
 
@@ -1533,6 +1573,29 @@ class PublicInstagramAdapter:
         except (OSError, ValueError, KeyError, TypeError):
             return {'kind': 'local-assets-unavailable'}
 
+    @staticmethod
+    def _finished_download(resume: Path, capture: dict) -> Path | None:
+        """Return the directory of an interrupted preparation whose download completed."""
+        if not resume.exists():
+            return None
+        checkpoint = json.loads(resume.read_text())
+        if checkpoint.get('completed') or checkpoint.get('refresh', False) != capture.get('refresh_requested', False):
+            return None
+        directory = Path(checkpoint['directory']).resolve()
+        if directory.parent != resume.parent.resolve():
+            raise ValueError('Checkpoint outside source directory')
+        if any(child.is_symlink() for child in directory.iterdir()):
+            raise ValueError('Unsafe file in checkpoint directory')
+        # Signed media URLs may expire. Keep old partial files, but renew metadata once on this later requested run.
+        return directory if (directory / 'download-complete.json').is_file() else None
+
+    def can_resume(self, capture: dict) -> bool:
+        resume = self.work / 'assets' / capture['source_id'] / 'resume.json'
+        try:
+            return not resume.is_symlink() and self._finished_download(resume, capture) is not None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False
+
     def prepare(self, capture: dict) -> dict:
         if self.deadline is None:
             self.deadline = time.monotonic() + 900
@@ -1545,25 +1608,13 @@ class PublicInstagramAdapter:
             return {'kind': 'local-assets-unavailable'}
         if receipt.exists() and not capture.get('refresh_requested'):
             return self._receipt(receipt, sid)
-        directory = None
         info = self.metadata.pop(sid, None)
-        if resume.exists():
-            try:
-                checkpoint = json.loads(resume.read_text())
-                if not checkpoint.get('completed') and checkpoint.get('refresh', False) == capture.get('refresh_requested', False):
-                    directory = Path(checkpoint['directory']).resolve()
-                    if directory.parent != receipt.parent.resolve():
-                        raise ValueError('Checkpoint outside source directory')
-                    if any(child.is_symlink() for child in directory.iterdir()):
-                        raise ValueError('Unsafe file in checkpoint directory')
-                    if (directory / 'download-complete.json').is_file():
-                        info = json.loads((directory / 'metadata.json').read_text())
-                    else:
-                        # Signed media URLs may expire. Keep old partial files, but
-                        # renew metadata once on this later requested run.
-                        directory = None
-            except (OSError, ValueError, KeyError, TypeError):
-                return {'kind': 'local-assets-unavailable'}
+        try:
+            directory = self._finished_download(resume, capture)
+            if directory:
+                info = json.loads((directory / 'metadata.json').read_text())
+        except (OSError, ValueError, KeyError, TypeError):
+            return {'kind': 'local-assets-unavailable'}
         if info is None:
             info = self._metadata(capture['retrieval_url'])
         if 'failure' in info:
@@ -1826,8 +1877,14 @@ def screenshots_changed(entry: dict, slides_root: Path) -> bool:
         return True  # Evidence that cannot be compared must not be published.
 
 
+def changed_screenshots_message(sid: str, queued: bool) -> str:
+    return f'Screenshots for {sid} changed after preparation. ' + (
+        'Run process.py again before publishing.' if queued else
+        'The save is no longer in inbox.md, so save the post again, then run process.py before publishing.')
+
+
 def waiting_slides(cache: dict, slides_root: Path, now: datetime) -> list[dict]:
-    """List the unfinished saves whose folder the user can add screenshots to, oldest first."""
+    """List the unfinished saves that screenshots can help, oldest first. The folder is None if there is none."""
     rows = []
     for sid, entry in entries_by_source(cache).items():
         if entry.get('outcome') in TERMINAL:
@@ -1835,13 +1892,13 @@ def waiting_slides(cache: dict, slides_root: Path, now: datetime) -> list[dict]:
         try:
             folder = slides_folder(slides_root, sid)
         except OSError:
-            continue  # An unreadable folder must not cost the run its finished evidence.
-        if folder is None:
+            folder = None  # An unreadable folder must not cost the run its finished evidence.
+        if folder is None and not entry.get('screenshots_wanted'):
             continue
         rows.append({'source_id': sid, 'saved_at': entry['saved_at'],
                      'days_waiting': max(0, (now - timestamp(entry['saved_at'])).days),
                      'reason': entry.get('temporary_reason') or 'never-attempted',
-                     'folder': str(folder.absolute())})
+                     'folder': str(folder.absolute()) if folder else None})
     return sorted(rows, key=lambda row: timestamp(row['saved_at']))
 
 
@@ -2033,6 +2090,8 @@ class InstagramSlideAdapter:
             check_source_budget(directory, deadline=self.deadline)
             atomic_write(receipt, json.dumps(result, indent=2))
             return result
+        except UnreadableImages:
+            return {'kind': 'slide-images-unreadable'}
         except VisionSetupError:
             return {'kind': 'local-ocr-setup-error'}
         except BudgetExceeded as exc:
@@ -2074,7 +2133,13 @@ class MediaAdapter:
         if parsed['kind'] == 'unsupported':
             return {'kind': 'unsupported-url' if parsed['platform'] else 'unsupported-platform'}
         if parsed['platform'] == 'instagram':
-            return self.instagram.resolve(capture)
+            resolution = self.instagram.resolve(capture)
+            sid = resolution.get('source_id', '')
+            if parsed['kind'] == 'short' and sid.startswith('instagram-'):
+                # Slides are fetched by post ID without following redirects. A /reel/ link tries video first, so
+                # a share link to a reel makes no extra request.
+                resolution['retrieval_url'] = f"https://www.instagram.com/reel/{sid.removeprefix('instagram-')}/"
+            return resolution
         if not self.tiktok_enabled:
             return {'kind': 'unsupported-platform'}
         cached = capture.get('source_id', '')
@@ -2115,7 +2180,7 @@ class MediaAdapter:
         def slide_result(result, asked=True):
             # The kind alone does not say which path failed, and only slide saves take turns in the queue.
             # A save that was passed over has not had its turn.
-            return {**result, 'slide_attempt': True} if asked and result['kind'] not in {'ready', 'partial'} else result
+            return result if result['kind'] in {'ready', 'partial'} else {**result, 'slide_attempt': asked}
 
         if (supplied := self.slides.from_folder(capture)) is not None:
             return slide_result(supplied)
@@ -2123,6 +2188,8 @@ class MediaAdapter:
         def not_video(result):
             return result['kind'] == 'blocked' and result.get('blocked_reason') == 'not-video'
 
+        if self.instagram.can_resume(capture):
+            return self._attempt(self.instagram.prepare, capture)
         unavailable = {'kind': 'carousel-fetch-unavailable'}
         post_link = urlsplit(capture['retrieval_url']).path.startswith('/p/')
         if not post_link:
@@ -2152,6 +2219,7 @@ class MediaAdapter:
                          and not slides['kind'].startswith('local-'))
         if result == unavailable or (slides_failed and result['kind'] not in {'ready', 'partial'}):
             self.slides.offer_folder(capture)
+            result = {**result, 'screenshots_wanted': True}  # Listed for the owner even if no folder could be made.
         return slide_result(result, asked=not skipped)
 
 
@@ -2175,6 +2243,8 @@ def render_note(metadata: dict, title: str, sections: dict, previous: str | None
     for heading, key in [('Claim', 'claim'), ('Verdict and why', 'verdict'),
                          ('Artifacts and evidence', 'artifacts'), ('Next action', 'next_action'),
                          ('Human notes', 'human_notes')]:
+        if not body.endswith('\n'):
+            body += '\n'  # A note may end without one, and its last section need not be written last.
         body += protected.get(heading, f'## {heading}\n\n{sections.get(key, "")}\n\n')
     return '---\n' + yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True) + '---\n' + body
 
@@ -2376,11 +2446,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.publish:
                 bundle = json.loads(args.publish.read_text())
                 entries = entries_by_source(state)
+                queued = {capture_source_id(capture, state) for capture in captures}
                 for item in [*bundle.get('notes', []), *bundle.get('digest', [])]:
                     sid = item['source_id']
                     if screenshots_changed(entries.get(sid, {}), vault / 'slides'):
-                        raise InputError(f'Screenshots for {sid} changed after preparation. '
-                                         'Run process.py again before publishing.')
+                        raise InputError(changed_screenshots_message(sid, sid in queued))
                 published = publish_bundle(bundle, vault, state, now, captures, work=args.work_dir)
                 state = reconcile_notes(args.notes, state)
                 write_cache(args.work_dir / 'url-cache.json', state)
@@ -2389,10 +2459,14 @@ def main(argv: list[str] | None = None) -> int:
             run_id = now.strftime('%Y%m%dT%H%M%SZ-') + uuid4().hex[:12]
             manifest_path = args.work_dir / f'manifest-{run_id}.json'
             unreadable = not args.preview and slides_unreadable(vault / 'slides')
+            unqueued = set()
             # Screenshots that cannot be compared are not known to have changed, so their evidence is kept.
             if not args.preview and not unreadable:
-                reopen_sources(state, {sid for sid, entry in entries_by_source(state).items()
-                                       if screenshots_changed(entry, vault / 'slides')})
+                changed = {sid for sid, entry in entries_by_source(state).items()
+                           if screenshots_changed(entry, vault / 'slides')}
+                # Only a save that is still in the inbox can be prepared again.
+                unqueued = changed - {capture_source_id(capture, state) for capture in captures}
+                reopen_sources(state, changed - unqueued, reason='screenshots-changed')
             selected = select_batch(captures, state, now)
             batch = {}
             if not args.preview:
@@ -2412,6 +2486,9 @@ def main(argv: list[str] | None = None) -> int:
                 for entry in pending:
                     if entry['outcome'] in {'ready', 'partial'}:
                         sid = entry['source_id']
+                        if sid in unqueued:
+                            unavailable[sid] = changed_screenshots_message(sid, False)
+                            continue
                         try:
                             verify_visual_evidence(entry.get('assets', {}), sid, args.work_dir)
                         except InputError as exc:

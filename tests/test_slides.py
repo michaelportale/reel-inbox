@@ -195,7 +195,7 @@ class FakeWeb:
 
         self.instaloader_module = SimpleNamespace(Instaloader=Loader, Post=Post,
                                                   LoginRequiredException=LoginRequired,
-                                                  PostChangedException=PostChanged)
+                                                  PostChangedException=PostChanged, __version__='99.0')
 
     def media_requests(self):
         return [r.url for r in self.requests if r.url != PAGE]
@@ -281,8 +281,22 @@ class FetchWorkerTests(unittest.TestCase):
         (self.directory / 'slide-01.jpg').write_bytes(b'earlier')
         with self.web(sidecar(image(1))):
             result = p.fetch_slides('Ab_1', self.directory)
-        self.assertEqual(result, {'outcome': 'carousel-fetch-unavailable'})
+        self.assertEqual(result, {'outcome': 'local-slide-write-error'})
         self.assertEqual((self.directory / 'slide-01.jpg').read_bytes(), b'earlier')
+
+    def test_full_disk_is_not_a_refusal(self):
+        with patch.object(Path, 'open', side_effect=OSError(28, 'No space left on device')):
+            self.assertEqual(self.fetch(sidecar(image(1)))[0], {'outcome': 'local-slide-write-error'})
+
+    def test_outdated_instaloader_asks_instagram_for_nothing(self):
+        pinned = p.pinned_instaloader()
+        self.assertGreater(pinned, (4, 0))
+        older = f'{pinned[0]}.{pinned[1] - 1}.9'
+        for version, outcome, requests in ((older, 'local-fetch-setup-error', 0), ('99.0', 'fetched', 2)):
+            with self.subTest(version), self.web(sidecar(image(1))) as fake:
+                fake.instaloader_module.__version__ = version
+                result = p.fetch_slides('Ab_1', Path(tempfile.mkdtemp(dir=self.directory)))
+                self.assertEqual((result['outcome'], len(fake.requests)), (outcome, requests))
 
     def test_single_photo_and_single_video_posts(self):
         photo = SimpleNamespace(shortcode='Ab_1', typename='GraphImage', caption=None, url=f'{IMAGE_HOST}1.jpg')
@@ -534,7 +548,7 @@ class SlidePreparationTests(unittest.TestCase):
     def test_failed_fetch_writes_no_receipt(self):
         saved = ['slide-01.jpg', 'slide-02.jpg']
         for outcome in ('rate-limit', 'post-unavailable', 'carousel-not-readable', 'timeout', 'network',
-                        'identity-conflict', 'carousel-fetch-unavailable'):
+                        'identity-conflict', 'carousel-fetch-unavailable', 'local-slide-write-error'):
             with self.subTest(outcome):
                 self.adapter = p.InstagramSlideAdapter(self.work, f'run-{outcome}', None)
                 self.assertEqual(self.fetch({'outcome': outcome}, files=saved), {'kind': outcome})
@@ -619,9 +633,14 @@ class SlidePreparationTests(unittest.TestCase):
         self.assertEqual(self.fetch(self.fetched(1)), {'kind': 'local-ocr-setup-error'})
         self.assertEqual(self.fetches, [])
 
+    def test_post_with_no_readable_image_does_not_blame_the_ocr_helper(self):
+        self.unread = {'slide-01.jpg', 'slide-02.jpg'}
+        self.assertEqual(self.fetch(self.fetched(2)), {'kind': 'slide-images-unreadable'})
+        self.assertFalse(self.receipt().exists())
+
     def test_broken_ocr_helper_writes_no_receipt(self):
-        self.unread = {'slide-01.jpg'}
-        self.assertEqual(self.fetch(self.fetched(1)), {'kind': 'local-ocr-setup-error'})
+        with patch('process.read_frames', side_effect=p.VisionSetupError('helper failed')):
+            self.assertEqual(self.fetch(self.fetched(1)), {'kind': 'local-ocr-setup-error'})
         self.assertFalse(self.receipt().exists())
 
 
@@ -971,8 +990,9 @@ class SlideRoutingTests(unittest.TestCase):
         resolution = self.adapter.resolve(capture)
         result = self.adapter.prepare({**capture, 'retrieval_url': p.clean_url(capture['original_url']),
                                        **resolution, **extra})
-        # The marker is for the queue, whose tests go through run_batch.
-        return {key: value for key, value in result.items() if key != 'slide_attempt'}, self.calls
+        # The markers are for the queue, whose tests go through run_batch.
+        return {key: value for key, value in result.items()
+                if key not in {'slide_attempt', 'screenshots_wanted'}}, self.calls
 
     def run_batch(self, captures, cache):
         self.new_adapter()
@@ -1024,14 +1044,32 @@ class SlideRoutingTests(unittest.TestCase):
                 self.assertEqual(self.prepare(f'reel/{code}/'), ({'kind': kind}, [('video', code)]))
         self.assertFalse(self.root.exists())
 
-    def test_share_links_keep_the_video_path(self):
-        self.videos['S'] = {'_type': 'playlist', 'id': 'A'}
+    def test_share_link_to_a_carousel_uses_slides(self):
+        self.videos['S'], self.slides['A'] = {'_type': 'playlist', 'id': 'A'}, 'ready'
         result, calls = self.prepare('share/S/')
-        self.assertEqual((result['kind'], result['blocked_reason'], calls), ('blocked', 'not-video', [('video', 'S')]))
-        # A known short link keeps its own address, whatever the cache says it leads to.
-        result, calls = self.prepare('share/S/', source_id='instagram-A')
-        self.assertEqual((result['blocked_reason'], calls[-1]), ('not-video', ('video', 'S')))
-        self.assertNotIn('slides', [kind for kind, _ in calls])
+        self.assertEqual((result['kind'], result['media_kind'], calls),
+                         ('ready', 'image', [('video', 'S'), ('slides', 'A')]))
+
+    def test_share_link_to_a_reel_asks_once(self):
+        self.videos['S'] = {'id': 'R'}
+        result, calls = self.prepare('share/reel/S/')
+        self.assertEqual((result['kind'], result['media_kind'], calls), ('ready', 'video', [('video', 'S')]))
+
+    def test_share_link_without_a_post_id_still_closes(self):
+        self.videos['S'] = NOT_VIDEO
+        entry, = self.run_batch([self.capture('share/S/')], p.new_cache())['attempts']
+        self.assertEqual((entry['blocked_reason'], self.calls), ('not-video', [('video', 'S')]))
+
+    def test_closed_share_carousel_is_recovered_by_reopening(self):
+        capture, cache = self.capture('share/S/'), p.new_cache()
+        entry = p.initial_entry({**capture, 'source_id': 'instagram-A'})
+        p.save_entry(cache, p.apply_result(entry, {'kind': 'blocked', 'blocked_reason': 'not-video',
+                                                   'evidence': 'Recorded before share links used slides.'}, 'old'))
+        p.reopen_sources(cache, {'instagram-A'})
+        self.videos['A'], self.slides['A'] = NOT_VIDEO, 'ready'
+        entry, = self.run_batch([capture, self.capture('p/A/', '2026-12-02T00:00:00Z')], cache)['attempts']
+        self.assertEqual((entry['source_id'], entry['outcome']), ('instagram-A', 'ready'))
+        self.assertIn(('slides', 'A'), self.calls)
 
     def test_refused_post_link_still_tries_video_once(self):
         self.slides['A'], self.videos['A'] = REFUSAL, 'ready'
@@ -1067,13 +1105,20 @@ class SlideRoutingTests(unittest.TestCase):
                 ('post-unavailable', 'post-unavailable', True), ('carousel-not-readable', 'carousel-not-readable', True),
                 ('timeout', 'timeout', True), ('identity-conflict', 'identity-conflict', True),
                 ('rate-limit', 'rate-limit', False), ('network', 'network', False),
-                ('unknown', 'local-fetch-setup-error', False))):
+                ('unknown', 'local-fetch-setup-error', False),
+                ('local-slide-write-error', 'local-slide-write-error', False))):
             for path in ('p', 'reel'):
                 with self.subTest(outcome=outcome, path=path):
                     code = f'{path}{index}'
                     self.slides[code], self.videos[code] = {'outcome': outcome}, NOT_VIDEO
                     self.assertEqual(self.prepare(f'{path}/{code}/')[0], {'kind': kind})
                     self.assertEqual(self.folder(code) is not None, offered)
+
+    def test_unreadable_slide_images_offer_a_folder(self):
+        self.slides['A'] = 'ready'
+        with patch('process.read_frames', side_effect=p.UnreadableImages('no image could be read')):
+            self.assertEqual(self.prepare('p/A/'), ({'kind': 'slide-images-unreadable'}, [('slides', 'A')]))
+        self.assertTrue(self.folder('A').is_dir())
 
     def test_folder_that_cannot_be_made_keeps_the_result(self):
         self.root.write_text('a file is in the way')
@@ -1172,6 +1217,54 @@ class SlideRoutingTests(unittest.TestCase):
         self.assertEqual((entry['temporary_reason'], entry['last_attempt_at']),
                          ('local-ocr-setup-error', self.now.isoformat()))
 
+    def test_finished_download_of_a_post_link_resumes_without_a_slide_request(self):
+        self.slides['A'], self.videos['A'] = {'outcome': 'video'}, 'ready'
+
+        def interrupted(cmd, **kwargs):
+            if '--transcribe' in cmd:
+                raise subprocess.TimeoutExpired('transcribe', 300)
+            return self.command(cmd, **kwargs)
+
+        with patch('process.bounded_run', side_effect=interrupted):
+            self.assertEqual(self.prepare('p/A/')[0], {'kind': 'timeout'})
+        self.slides['A'] = {'outcome': 'post-unavailable'}
+        result, calls = self.prepare('p/A/')
+        self.assertEqual((result['kind'], result['media_kind'], calls), ('ready', 'video', []))
+
+    def test_unfinished_download_of_a_post_link_still_asks_for_slides(self):
+        self.slides['A'], self.videos['A'] = {'outcome': 'video'}, 'ready'
+
+        def interrupted(cmd, **kwargs):
+            if '--load-info-json' in cmd:
+                raise subprocess.TimeoutExpired('download', 180)
+            return self.command(cmd, **kwargs)
+
+        with patch('process.bounded_run', side_effect=interrupted):
+            self.assertEqual(self.prepare('p/A/')[0], {'kind': 'timeout'})
+        self.assertEqual(self.prepare('p/A/')[1], [('slides', 'A'), ('video', 'A')])
+
+    def test_reel_that_once_used_slides_keeps_taking_turns(self):
+        captures, cache = [self.capture('reel/A/')], p.new_cache()
+        self.slides['A'], self.videos['A'] = REFUSAL, NOT_VIDEO
+        self.run_batch(captures, cache)
+        self.videos['A'] = 'ERROR: something else'
+        entry, = self.run_batch(captures, cache)['attempts']
+        self.assertEqual((entry['temporary_reason'], entry['last_attempt_at']), ('ambiguous', self.now.isoformat()))
+        stamp = entry['last_attempt_at']
+        self.videos['A'] = 'network is unreachable'
+        entry, = self.run_batch(captures, cache)['attempts']
+        self.assertEqual((entry['temporary_reason'], entry['last_attempt_at']), ('network', stamp))
+
+    def test_skipped_post_keeps_its_turn_when_its_video_attempt_fails(self):
+        captures, cache = [self.capture('p/A/')], p.new_cache()
+        self.slides['A'], self.videos['A'] = REFUSAL, NOT_VIDEO
+        self.run_batch(captures, cache)
+        stamp = self.now.isoformat()
+        self.videos['A'] = subprocess.TimeoutExpired('metadata', 90)
+        with patch('process.InstagramSlideAdapter.fetch', return_value=SKIPPED):
+            entry, = self.run_batch(captures, cache)['attempts']
+        self.assertEqual((entry['temporary_reason'], entry['last_attempt_at']), ('timeout', stamp))
+
     def test_rate_limit_keeps_a_carousels_place(self):
         captures = [self.capture('p/A/', '2026-11-01T00:00:00Z'), self.capture('reel/R/', '2026-11-02T00:00:00Z')]
         self.videos.update(A=NOT_VIDEO, R='ERROR: something else')
@@ -1219,7 +1312,8 @@ class SlideRoutingTests(unittest.TestCase):
             stream.truncate(p.SLIDE_BYTES + 1)
         waiting = {'refused': 'carousel-fetch-unavailable', 'empty': 'slides-not-synced',
                    'huge': 'screenshots-over-limit'}
-        self.assertEqual({'post-unavailable', 'carousel-not-readable', 'carousel-fetch-skipped', *waiting.values()},
+        self.assertEqual({'post-unavailable', 'carousel-not-readable', 'carousel-fetch-skipped',
+                          'slide-images-unreadable', *waiting.values()},
                          p.SLIDE_WAITING)
         for code, kind in waiting.items():
             with self.subTest(kind):
@@ -1505,6 +1599,29 @@ class SlideCommandTests(unittest.TestCase):
                          [('instagram-Cd_2', 'slides-not-synced')])
         self.assertEqual(manifest['messages'], [])
 
+    def test_save_whose_folder_could_not_be_made_is_listed(self):
+        self.save('p/Ab_1/', 'reel/Re_2/')
+        self.root.write_text('a file is in the way')
+        self.slides['Ab_1'], self.videos['Ab_1'] = REFUSAL, NOT_VIDEO
+        self.videos['Re_2'] = 'ERROR: something else'
+        expected = [('instagram-Ab_1', 'carousel-fetch-unavailable', None)]
+
+        def rows(manifest):
+            return [(row['source_id'], row['reason'], row['folder']) for row in manifest['waiting_slides']]
+
+        self.assertEqual(rows(self.prepare()), expected)
+        # A later run that does not try it must still list it.
+        cache = p.read_cache(self.cache)
+        cache['retry_after'] = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        p.write_cache(self.cache, cache)
+        manifest = self.prepare()
+        self.assertEqual((manifest['attempts'], rows(manifest)), ([], expected))
+        cache['retry_after'] = None
+        p.write_cache(self.cache, cache)
+        self.slides['Ab_1'] = 2
+        self.assertEqual(rows(self.prepare()), [])
+        self.assertNotIn('screenshots_wanted', self.entry())
+
     def test_skipped_fetch_is_not_reported_as_refused(self):
         self.save('p/Ab_1/')
         self.videos['Ab_1'] = NOT_VIDEO
@@ -1547,6 +1664,25 @@ class SlideCommandTests(unittest.TestCase):
         self.assertEqual([Path(frame['path']).read_bytes() for frame in second['assets']['frames']],
                          [png(n) for n in range(1, 6)])
 
+    def test_changed_save_missing_from_the_inbox_keeps_its_evidence(self):
+        self.save('p/Ab_1/')
+        self.screenshots('Ab_1', 1)
+        first, = self.prepare()['pending_notes']
+        self.save()
+        self.screenshots('Ab_1', 2)
+        manifest = self.prepare()
+        self.assertEqual(self.entry()['preparation_run_id'], first['preparation_run_id'])
+        self.assertEqual(self.entry()['outcome'], 'partial')
+        # Nothing can prepare it again, so it is reported instead of being offered for a note that would be refused.
+        self.assertEqual(manifest['pending_notes'], [])
+        row, = manifest['unavailable_evidence']
+        self.assertEqual(row['source_id'], 'instagram-Ab_1')
+        self.assertIn('no longer in inbox.md', row['message'])
+        code, _, error = self.publish(first)
+        self.assertEqual((code, error.strip()), (2, row['message']))
+        self.save('p/Ab_1/')
+        self.assertEqual(len(self.prepare()['pending_notes'][0]['assets']['frames']), 2)
+
     def test_changed_save_that_must_wait_is_not_offered(self):
         self.save('p/Ab_1/')
         self.screenshots('Ab_1', 1, 2, 3)
@@ -1559,7 +1695,8 @@ class SlideCommandTests(unittest.TestCase):
         self.assertEqual((manifest['selected'], manifest['attempts'], manifest['pending_notes']), ([], [], []))
         self.assertEqual(manifest['summary']['pending_notes'], 0)
         self.assertEqual([(row['source_id'], row['reason']) for row in manifest['waiting_slides']],
-                         [('instagram-Ab_1', 'never-attempted')])
+                         [('instagram-Ab_1', 'screenshots-changed')])
+        self.assertEqual(manifest['summary']['waiting_reasons'], {'screenshots-changed': 1})
         # Once the wait is over, the save is prepared from the full folder.
         cache = p.read_cache(self.cache)
         cache['retry_after'] = None
@@ -1770,6 +1907,19 @@ class SlideCommandTests(unittest.TestCase):
         human = '## Human notes\nMy thoughts.\n\n## Claim\nMy claim.\n\n'
         action = '## Next action\nMy step.\n\n## Artifacts and evidence\nMy links.\n\n'
         self.assertTrue(self.republished(human + action).endswith(action + human))
+
+    def test_republish_keeps_a_reordered_note_without_a_final_newline(self):
+        human, action = '## Human notes\nMy thoughts.\n\n', '## Next action\nMy step.'
+        self.assertTrue(self.republished(human + action).endswith(action + '\n' + human))
+
+    def test_write_gate_allows_only_a_missing_final_newline(self):
+        old = '## Human notes\nMine.\n\n## Next action\nMy step.'
+        self.assertTrue(p.sections_preserved(old, '## Next action\nMy step.\n## Human notes\nMine.\n\n'))
+        for new in ('## Next action\nMy step.\n\n## Human notes\nMine.\n\n',
+                    '## Next action\nMy step\n## Human notes\nMine.\n\n',
+                    '## Next action\nMy step.\n## Human notes\nMine.\n', '## Next action\nMy step.\n'):
+            with self.subTest(new=new):
+                self.assertFalse(p.sections_preserved(old, new))
 
     def test_republish_repeats_rather_than_drops_what_follows_a_protected_section(self):
         # Nothing shows whether an agent heading below an owner's section is the agent's text or theirs.

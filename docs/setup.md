@@ -10,7 +10,7 @@ python -m venv .venv
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-If you installed an earlier version, run the `pip install` line again. Carousel support added a dependency, instaloader. Without it, carousel saves wait as `local-fetch-setup-error`.
+If you installed an earlier version, run the `pip install` line again. Carousel support added a dependency, instaloader. Without it, or with a version older than the one in `requirements.txt`, carousel saves wait as `local-fetch-setup-error`.
 
 Obtain a compatible MLX Whisper checkpoint separately. Whisper large-v3-turbo is the intended model. The processor requires an existing local model directory containing `config.json` and weights; it does not automatically download a model. Keep it under ignored `.work/models/`.
 
@@ -114,7 +114,7 @@ yt-dlp still handles videos. `/p/` links try the slide fetch first, then yt-dlp 
 
 ### Add screenshots from an iPhone
 
-When a fetch fails and screenshots could help, the tool creates an empty folder named `slides/<saved date> <post ID>/` in the vault. The run output lists it under `waiting_slides`. If the slide fetch itself fails because of a rate limit, lost network or a local setup error, no folder is created. If Instagram refuses the slide fetch and yt-dlp then fails that way, the folder is still created.
+When a fetch fails and screenshots could help, the tool creates an empty folder named `slides/<saved date> <post ID>/` in the vault. The run output lists it under `waiting_slides`. If the folder could not be created, the save is still listed, with `folder` set to null. If the slide fetch itself fails because of a rate limit, lost network or a local setup error, no folder is created. If Instagram refuses the slide fetch and yt-dlp then fails that way, the folder is still created.
 
 1. Take a screenshot of each slide, in order.
 2. In Photos, select the screenshots, tap Share, then Save to Files.
@@ -124,7 +124,7 @@ When a fetch fails and screenshots could help, the tool creates an empty folder 
 
 Images are used in filename order, with numbers compared as numbers, so `IMG_9` comes before `IMG_10`. Rename files if the order is wrong. JPEG, PNG, WebP and HEIC work. Other files are skipped and counted in the note's gaps. Subfolders and hidden files are ignored.
 
-Keep the images downloaded on the Mac until the note is published. If one is still only in iCloud, the save waits as `slides-not-synced`. If the set of images or their order changes after preparation, the publisher refuses the old evidence, and the next `process.py` run prepares it again. Emptying the folder is the exception: the prepared copies are kept and stay valid.
+Keep the images downloaded on the Mac until the note is published. If one is still only in iCloud, the save waits as `slides-not-synced`. If the set of images or their order changes after preparation, the publisher refuses the old evidence, and the next `process.py` run prepares it again. Emptying the folder is the exception: the prepared copies are kept and stay valid. If the save's line is no longer in `inbox.md`, it cannot be prepared again. Its earlier evidence is kept and listed under `unavailable_evidence`. Save the post again, then run `process.py`.
 
 If the `slides/` folder itself cannot be read, the run says so in `messages` and carries on as if no save had screenshots. Evidence already prepared from screenshots is kept, but the publisher refuses it until the folder can be read again. Check the folder in Finder.
 
@@ -148,7 +148,7 @@ Not supported:
 
 - Video slides. In a mixed carousel they are listed as gaps, and the note is `partial`. A carousel with only video slides is not read.
 - TikTok photo posts.
-- Instagram `/share/` links to carousels. They close as `blocked: not-video` when yt-dlp finds no video. Save the `/p/` link from the start. If a share save has already closed, saving the `/p/` link works only if the closed save is listed under a `url-` ID. If it closed as `instagram-POST_ID`, the `/p/` link joins that closed save, and `--reopen` tries the share link again. It cannot be recovered this way today.
+- Some Instagram `/share/` links to carousels. When yt-dlp can tell which post the link leads to, the slides are read as usual. When it only reports that there is no video, the save closes as `blocked: not-video` under a `url-` ID. Save the post's `/p/` link instead; it is treated as a new save. A share save that closed earlier as `instagram-POST_ID` can be read now with `--reopen instagram-POST_ID`. This has been tested offline only, not with a real share link.
 
 ### What closes a save
 
@@ -160,6 +160,9 @@ Not supported:
 | `carousel-not-readable` | Over a slide or size limit, or every slide is a video | After three separate runs |
 | `slides-not-synced` | A screenshot is not fully on the Mac or changed while being read, or the post's folder cannot be read | Never |
 | `screenshots-over-limit` | Too many screenshots, or too large | Never |
+| `slide-images-unreadable` | OCR ran but could not read any image in the post | Never |
+| `local-slide-write-error` | The Mac could not save a slide, for example because the disk is full | Never |
+| `screenshots-changed` | The screenshots changed after preparation, and the save has not been prepared again yet | Never |
 
 The three runs do not need the same reason or need to be in a row. The save then closes as `blocked: retrieval-failed`. Timeouts, rate limits, lost network and local setup errors do not count. A save whose folder holds images, or cannot be read, is not closed by this rule. The exception is when the whole `slides/` folder cannot be read.
 
