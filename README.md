@@ -33,7 +33,7 @@ I save short videos that claim to teach something useful: a tool, a prompt, a wo
                                          v
                                 process.py --publish bundle.json
                                   checks every precondition, then writes
-                                  notes/<source>.md in the vault
+                                  notes/<source>.md and ledger.json in the vault
 ```
 
 Python does the mechanical work and enforces the rules. The model does the reading and the judging, and can only write through the publisher.
@@ -46,6 +46,7 @@ The vault holds notes I edit by hand, and the input is untrusted video content, 
 
 - **SHA-256 write gate.** To change a note, the bundle must carry the SHA-256 of the note's exact current text. If the file changed since the agent read it, or was never read, the publisher refuses and leaves it intact. A new note is created with an exclusive open, so an existing file is never overwritten.
 - **Decisions are spoken, not typed.** I answer a short brief in chat, and the publisher writes the choice into the note with my words. `review`, `acted_on`, `reference_only` and `decision` change on an existing note only that way.
+- **One row per tool.** The same tool turns up in several posts, so `ledger.json` keeps one row for it with the decision, and a decided tool is not brought up again.
 - **Human edits survive.** Unknown custom fields, the *Next action* and *Human notes* sections (with any headings I add there) and original URL aliases cannot be altered or dropped by a publish.
 - **A note must match a preparation.** Each note item must name the run that produced its source's outcome, and the note's status comes from that cached outcome, never from the bundle. A ready or partial note therefore has real evidence behind it: a downloaded video with its transcript (or a record that it has no audio), or slide images read by local OCR, either fetched or supplied as screenshots. A blocked note has a recorded reason instead. A source that was never attempted cannot be published, and a preview run is not evidence.
 - **Writes stay inside the notes directory.** A destination outside it is a conflict, not a write.
@@ -68,13 +69,14 @@ python -m venv .venv
 # ...the reviewing agent applies prompts/triage.md and writes a bundle...
 .venv/bin/python process.py --publish .work/review-bundle.json
 .venv/bin/python process.py --decide .work/decisions.json   # record choices on published notes
+.venv/bin/python process.py --known "code review"            # what has been decided, without quoted words
 
 .venv/bin/python process.py --preview --inbox /abs/inbox.md --notes /abs/notes   # queue only, no retrieval
 ```
 
 Configuration, models, downloaded media, transcripts and generated notes stay local and are ignored by Git.
 
-Transcription and OCR are local. Triage is not: whatever the reviewing agent reads (transcripts, OCR text, selected frames or slides, and excerpts of related earlier notes, including Human notes) is sent to that agent's provider.
+Transcription and OCR are local. Triage is not: whatever the reviewing agent reads (transcripts, OCR text, selected frames or slides, excerpts of related earlier notes, including Human notes, and matching ledger rows) is sent to that agent's provider.
 
 ## Responsible use
 

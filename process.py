@@ -53,6 +53,10 @@ CHOICES = {
 }
 # Only a decision in the owner's own words may change these on an existing note.
 DECISION_FIELDS = ('review', 'reference_only', 'acted_on', 'decision')
+DECISION_KEYS = {'choice', 'said', 'used_on'}
+ITEM_KEYS = {'name', 'link', 'job', 'finding', 'checked_on', 'source_id', 'decision'}
+NAME_LIMIT = 100
+KNOWN_LIMIT = 60
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
 MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'unknown'}
 SLIDE_LIMIT = 20
@@ -216,6 +220,35 @@ def check_choice(decision: object) -> None:
         raise InputError('Decision choice must be one of: ' + ', '.join(CHOICES) + '.')
     if not isinstance(decision.get('said'), str) or not decision['said'].strip():
         raise InputError("A decision needs the owner's own words in said.")
+
+
+def check_keys(value: object, allowed: set, what: str) -> None:
+    """Refuse a misspelled field instead of dropping it silently."""
+    if not isinstance(value, dict):
+        raise InputError(f'Each {what} must be a mapping.')
+    if unknown := sorted(map(str, value.keys() - allowed)):
+        raise InputError(f'Unknown {what} fields: ' + ', '.join(unknown))
+
+
+def required_source_id(item: object, what: str) -> str:
+    sid = item.get('source_id') if isinstance(item, dict) else None
+    if not isinstance(sid, str) or not sid:
+        raise InputError(f'Every {what} needs a source_id.')
+    return sid
+
+
+def check_record(decision: object) -> None:
+    """Check a decision as it is kept in a note or the ledger."""
+    check_choice(decision)
+    real_day(decision.get('decided_on'))
+    if decision.get('used_on') is not None:
+        real_day(decision['used_on'])
+
+
+def keep_stored(stored: dict | None, new: dict) -> dict:
+    """Saying the same thing again, perhaps in a rerun after midnight, keeps the day it was first said."""
+    same = stored and all(stored.get(key) == new.get(key) for key in DECISION_KEYS)
+    return stored if same else new
 
 
 def checked_decision(raw: dict, now: datetime) -> dict:
@@ -818,9 +851,7 @@ def parse_note(text: str) -> dict:
         for field in ('decided_on', 'used_on'):
             if isinstance(decision.get(field), (datetime, date)):
                 decision[field] = decision[field].isoformat()
-        real_day(decision.get('decided_on'))
-        if decision.get('used_on') is not None:
-            real_day(decision['used_on'])
+        check_record(decision)
     required = {'source_id', 'source_url', 'saved_at', 'processed_at', 'status',
                 'blocked_reason', 'review', 'acted_on', 'reference_only'}
     if required - metadata.keys():
@@ -1098,8 +1129,8 @@ def memory_asset_json(work: Path, sid: str, asset: object, name: str) -> dict:
     return {}
 
 
-def related_prior_notes(entry: dict, index: list[dict], work: Path) -> list[dict]:
-    """Rank exact references first, then informative overlap with a note's subject."""
+def source_text(entry: dict, work: Path) -> str:
+    """The words one prepared source contains: title, caption, transcript and on-screen text."""
     assets = entry['assets']
     sid = entry['source_id']
     transcript = memory_asset_json(work, sid, assets.get('transcript'), 'transcript')
@@ -1111,7 +1142,13 @@ def related_prior_notes(entry: dict, index: list[dict], work: Path) -> list[dict
             lines = frame.get('lines', []) if isinstance(frame, dict) else []
             if isinstance(lines, list):
                 parts.extend(line.get('text') for line in lines[:128] if isinstance(line, dict))
-    evidence_text = '\n'.join(t[:65536] for t in parts if isinstance(t, str))
+    return '\n'.join(t[:65536] for t in parts if isinstance(t, str))
+
+
+def related_prior_notes(entry: dict, index: list[dict], work: Path) -> list[dict]:
+    """Rank exact references first, then informative overlap with a note's subject."""
+    sid = entry['source_id']
+    evidence_text = source_text(entry, work)
     linked_repos = frozenset(url for note in index for url in note['linked_repos'])
     refs, terms = memory_signals(evidence_text, linked_repos=linked_repos)
     from collections import Counter
@@ -1137,6 +1174,171 @@ def related_prior_notes(entry: dict, index: list[dict], work: Path) -> list[dict
                    'reason': {'references': sorted(exact)[:5], 'terms': best}}
         ranked.append((-len(exact), -score, summary['source_id'], summary))
     return [row[-1] for row in sorted(ranked)[:5]]
+
+
+# One row per tool across posts, kept beside the inbox, so a decided tool is not brought up again.
+def new_ledger() -> dict:
+    return {'version': 1, 'items': {}, 'trials': {}}
+
+
+def check_row(row: object) -> None:
+    text_or_none = (str, type(None))
+    if not (isinstance(row, dict) and isinstance(row['name'], str) and row['name'].strip()
+            and isinstance(row['job'], str) and isinstance(row['link'], text_or_none)
+            and isinstance(row['finding'], text_or_none) and isinstance(row['sources'], list)
+            and all(isinstance(sid, str) for sid in row['sources']) and isinstance(row['history'], list)):
+        raise ValueError('invalid row')
+    if row['checked_on'] is not None:
+        real_day(row['checked_on'])
+    for decision in row['history'] + ([] if row['decision'] is None else [row['decision']]):
+        check_record(decision)
+
+
+def load_ledger(path: Path) -> tuple[dict, str | None]:
+    """Return the ledger and the text it was read from, which is None when there is no file yet."""
+    unreadable = f'Ledger unreadable: {path}; preserve it and repair it, or wait for sync.'
+    if path.is_symlink():
+        raise InputError(f'Symlinked ledger: {path}; verify vault mapping.')
+    try:
+        text = path.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return new_ledger(), None
+    except (OSError, UnicodeError) as exc:
+        raise InputError(unreadable) from exc
+    try:
+        ledger = json.loads(text)
+        if ledger['version'] != 1 or not isinstance(ledger['items'], dict) or not isinstance(ledger['trials'], dict):
+            raise ValueError('unknown ledger schema')
+        for row in ledger['items'].values():
+            check_row(row)
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise InputError(unreadable) from exc
+    return ledger, text
+
+
+def read_ledger(path: Path) -> dict:
+    return load_ledger(path)[0]
+
+
+def write_ledger(path: Path, ledger: dict, expected_text: str | None) -> None:
+    if load_ledger(path)[1] != expected_text:
+        raise ConflictError(f'{path.name} changed during this run; left intact. Run the same command again.')
+    atomic_write(path, json.dumps(ledger, indent=2, ensure_ascii=False) + '\n')
+
+
+def item_key(name: str, link: str | None) -> str:
+    if link is not None:
+        if not (reference := memory_reference(link)):
+            raise InputError(f'Unusable link for {name}: use its public web or GitHub address, or omit link.')
+        return reference
+    slug = re.sub(r'[^\w+#]+', '-', name.casefold()).strip('-')
+    if not slug:
+        raise InputError('An item name needs letters or numbers.')
+    return 'name:' + slug
+
+
+def checked_item(raw: object, now: datetime) -> dict:
+    check_keys(raw, ITEM_KEYS, 'item')
+
+    def line(field):
+        value = raw.get(field)
+        if not isinstance(value, str) or len(value.strip().splitlines()) != 1 or len(value.strip()) > NAME_LIMIT:
+            raise InputError(f'An item {field} must be one line of 1 to {NAME_LIMIT} characters.')
+        return ' '.join(value.split())
+
+    item = {'name': line('name'), 'job': line('job'), 'link': raw.get('link'),
+            'source_id': raw.get('source_id'), 'finding': raw.get('finding'),
+            'checked_on': raw.get('checked_on'), 'decision': None}
+    if item['link'] is not None:
+        if not isinstance(item['link'], str):
+            raise InputError('An item link must be text.')
+        item['link'] = item_key(item['name'], item['link'])
+    item_key(item['name'], None)
+    if item['source_id'] is not None:
+        required_source_id(raw, 'item')
+    if item['finding'] is not None and not isinstance(item['finding'], str):
+        raise InputError('An item finding must be text.')
+    if item['checked_on'] is not None:
+        real_day(item['checked_on'])
+    if raw.get('decision') is not None:
+        check_keys(raw['decision'], DECISION_KEYS, 'decision')
+        item['decision'] = checked_decision(raw['decision'], now)
+    return item
+
+
+def item_row(rows: dict, name: str, link: str | None) -> str:
+    """Find the key of the row an item belongs to, which may be a new one."""
+    by_name = item_key(name, None)
+    if link:
+        # A link found after a name-only mention takes that row over, decision and all.
+        if link not in rows and by_name in rows and not rows[by_name]['link']:
+            rows[link] = {**rows.pop(by_name), 'link': link}
+        return link
+    linked = [key for key, row in rows.items() if row['link'] and item_key(row['name'], None) == by_name]
+    if len(linked) > 1:
+        raise InputError(f'More than one tool is called {name}; give this item its link.')
+    return linked[0] if linked else by_name
+
+
+def merge_items(ledger: dict, items: list[dict], now: datetime) -> dict:
+    """Return the ledger with these sightings and decisions added. The input is left alone."""
+    result = copy.deepcopy(ledger)
+    rows = result['items']
+    decided = {}
+    # Linked items go first, so a name-only one is matched against every row this batch knows about.
+    for item in sorted((checked_item(raw, now) for raw in items), key=lambda item: item['link'] is None):
+        key = item_row(rows, item['name'], item['link'])
+        row = rows.setdefault(key, {'name': item['name'], 'link': item['link'], 'job': item['job'],
+                                    'finding': None, 'checked_on': None, 'sources': [],
+                                    'decision': None, 'history': []})
+        row['job'] = item['job']
+        if item['finding'] is not None:
+            row.update(finding=item['finding'], checked_on=item['checked_on'])
+        elif item['checked_on'] is not None:
+            row['checked_on'] = item['checked_on']
+        if item['source_id'] and item['source_id'] not in row['sources']:
+            row['sources'].append(item['source_id'])
+        if decision := item['decision']:
+            first = decided.setdefault(key, decision)
+            if keep_stored(first, decision) is not first:
+                raise InputError(f'Two decisions for {item["name"]}; record one.')
+            current = keep_stored(row['decision'], decision)
+            if row['decision'] and current is not row['decision']:
+                row['history'].append(row['decision'])
+            row['decision'] = current
+    return result
+
+
+def known_items(text: str, ledger: dict) -> list[dict]:
+    """Rows this text mentions by link or whole name, decided ones first when there are too many."""
+    rows = ledger['items'].values()
+    references = artifact_references(text, linked_repos=frozenset(row['link'] for row in rows if row['link']))
+    # A name inside an address belongs to that address, which may be another tool's.
+    words = MEMORY_URL.sub(' ', text)
+
+    def named(name):
+        # Short names are too often ordinary words, so those match by link only.
+        pattern = r'(?<![\w-])' + r'\s+'.join(map(re.escape, name.split())) + r'(?![\w-])'
+        return len(name) >= 4 and re.search(pattern, words, re.IGNORECASE)
+
+    matches = [copy.deepcopy(row) for row in rows if row['link'] in references or named(row['name'])]
+    if len(matches) > KNOWN_LIMIT:
+        matches.sort(key=lambda row: row['decision'] is None)
+    return matches[:KNOWN_LIMIT]
+
+
+def shared_rows(text: str, ledger: dict) -> list[dict]:
+    """What --known shows other projects: matches by mention or job, without the owner's words."""
+    rows = known_items(text, ledger)
+    job = ' '.join(text.split()).casefold()
+    rows += [row for row in ledger['items'].values() if row['job'].casefold() == job and row not in rows]
+    shared = []
+    for row in rows:
+        row = {key: value for key, value in row.items() if key != 'history'}
+        if row['decision']:
+            row['decision'] = {key: value for key, value in row['decision'].items() if key != 'said'}
+        shared.append(row)
+    return shared
 
 
 def reconcile_notes(notes_dir: Path, cache: dict, *, prior_index: list[dict] | None = None) -> dict:
@@ -2294,6 +2496,50 @@ def render_note(metadata: dict, title: str, sections: dict, previous: str | None
     return note_document(metadata, body)
 
 
+def finished_write(before: str, text: str) -> bool:
+    """Tell whether a note already holds what would be written, apart from when it was processed."""
+    old, new = parse_note(before), parse_note(text)
+    for note in (old, new):
+        note['metadata'].pop('processed_at')
+    return (old['metadata'], old['body']) == (new['metadata'], new['body'])
+
+
+def read_notes(notes_dir: Path) -> dict:
+    documents = {}
+    for path in notes_dir.glob('*.md'):
+        document = read_note(path)
+        sid = document['metadata']['source_id']
+        if sid in documents:
+            raise ConflictError(f'Multiple notes for {sid}; leave them intact and reconcile manually.')
+        documents[sid] = (path, document)
+    return documents
+
+
+def payload_items(payload: dict) -> list[dict]:
+    items = payload.get('items', [])
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise InputError('items must be a list of mappings.')
+    return items
+
+
+def stage_items(vault: Path, items: list[dict], now: datetime, note_ids: set) -> Callable[[], None]:
+    """Check the ledger items before any write, and return the write to make once the notes are done."""
+    if not items:
+        return lambda: None
+    path = vault / 'ledger.json'
+    ledger, text = load_ledger(path)
+    merged = merge_items(ledger, items, now)
+    for item in items:
+        if item.get('source_id') is not None and item['source_id'] not in note_ids:
+            raise InputError(f'No note for {item["source_id"]}.')
+
+    def commit():
+        if merged != ledger:
+            write_ledger(path, merged, text)
+
+    return commit
+
+
 def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, work: Path | None = None) -> dict:
     """Publish a trusted agent-authored review, never a source-supplied bundle.
 
@@ -2304,8 +2550,16 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, wor
     notes_dir = vault / 'notes'
     if (vault / 'inbox.md').exists():
         read_snapshot(vault / 'inbox.md')  # A sync failure must stop the publish before any note is written.
-    decisions = {item['source_id']: checked_decision(item['decision'], now)
-                 for item in bundle.get('notes', []) if item.get('decision') is not None}
+    items = payload_items(bundle)
+    for item in items:
+        required_source_id(item, 'item')
+    decisions = {}
+    for item in bundle.get('notes', []):
+        sid = required_source_id(item, 'note')
+        if item.get('decision') is not None:
+            if isinstance(item['decision'], dict):
+                check_keys(item['decision'], DECISION_KEYS, 'decision')
+            decisions[sid] = checked_decision(item['decision'], now)
     entries = entries_by_source(cache)
     writes = {}
     seen = set()
@@ -2322,7 +2576,17 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, wor
         path = Path(entry['note_path']) if entry.get('note_path') else notes_dir / f'{sid}.md'
         if path.resolve().parent != notes_dir.resolve():
             raise ConflictError('Note destination is outside the configured notes directory.')
-        before = checked_existing(path, item.get('expected_sha256'))
+        conflict = None
+        try:
+            before = checked_existing(path, item.get('expected_sha256'))
+        except ConflictError as exc:
+            if not path.exists():
+                raise
+            before, conflict = path.read_text(encoding='utf-8'), exc
+            try:
+                parse_note(before)
+            except InputError:
+                raise exc  # Not a note at all, so it cannot be this bundle's own finished write.
         if before:
             metadata = copy.deepcopy(parse_note(before)['metadata'])
             # Older notes lack this field; their current processed_at is the best record.
@@ -2337,50 +2601,67 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, wor
         merge_media_metadata(metadata, entry)
         metadata['source_urls'] = list(dict.fromkeys(metadata.get('source_urls', [metadata['source_url']]) + entry['source_urls']))
         if sid in decisions:
+            decisions[sid] = keep_stored(metadata.get('decision'), decisions[sid])
             metadata = apply_decision(metadata, decisions[sid])
         text = render_note(metadata, item['title'], item, before)
         parse_note(text)
-        writes[sid] = (path, before, text)
+        if conflict is None:
+            writes[sid] = (path, before, text)
+        elif not finished_write(before, text):
+            raise conflict  # Anything but an interrupted run's own finished write stays a conflict.
+    note_ids = seen | (read_notes(notes_dir).keys() if items else set())
+    commit_items = stage_items(vault, items, now, note_ids)
     for sid, (path, before, after) in writes.items():
         safe_write_note(path, after, before, decision=decisions.get(sid))
-    return {'notes_written': len(writes)}
+    commit_items()
+    return {'notes_written': len(writes), **({'items_recorded': len(items)} if items else {})}
 
 
 def record_decisions(payload: dict, vault: Path, now: datetime) -> dict:
-    """Record the owner's choices on published notes, leaving each body as it is.
+    """Record the owner's choices on published notes, leaving each body as it is, and on ledger items.
 
-    Every decision and note hash is checked before the first write.
+    Every decision, item and note hash is checked before the first write.
     """
-    items = payload.get('decisions') if isinstance(payload, dict) else None
-    if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
-        raise InputError('Provide a nonempty list of decisions.')
-    decisions = [checked_decision(item, now) for item in items]
+    if not isinstance(payload, dict):
+        raise InputError('Provide a nonempty list of decisions or items.')
+    entries, items = payload.get('decisions', []), payload_items(payload)
+    if (not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries)
+            or not (entries or items)):
+        raise InputError('Provide a nonempty list of decisions or items.')
+    decisions = []
+    for entry in entries:
+        required_source_id(entry, 'decision')
+        check_keys(entry, DECISION_KEYS | {'source_id', 'expected_sha256'}, 'decision')
+        decisions.append(checked_decision(entry, now))
     notes_dir = vault / 'notes'
-    documents = {}
-    for path in notes_dir.glob('*.md'):
-        document = read_note(path)
-        sid = document['metadata']['source_id']
-        if sid in documents:
-            raise ConflictError(f'Multiple notes for {sid}; leave them intact and reconcile manually.')
-        documents[sid] = (path, document)
-    writes = {}
-    for item, decision in zip(items, decisions):
-        sid = item['source_id']
-        if sid in writes:
+    documents = read_notes(notes_dir)
+    writes, seen = [], set()
+    for entry, decision in zip(entries, decisions):
+        sid = entry['source_id']
+        if sid in seen:
             raise InputError(f'Two decisions for {sid}; record one.')
+        seen.add(sid)
         if sid not in documents:
             raise InputError(f'No note for {sid}.')
         path, document = documents[sid]
         if path.resolve().parent != notes_dir.resolve():
             raise ConflictError('Note destination is outside the configured notes directory.')
-        before = checked_existing(path, item.get('expected_sha256'))
+        decision = keep_stored(document['metadata'].get('decision'), decision)
         metadata = apply_decision(document['metadata'], decision)
+        try:
+            before = checked_existing(path, entry.get('expected_sha256'))
+        except ConflictError:
+            if metadata == document['metadata']:
+                continue  # An interrupted run already wrote this one.
+            raise
         text = note_document(metadata, document['body'])
         parse_note(text)
-        writes[sid] = (path, text, before, decision)
-    for path, text, before, decision in writes.values():
+        writes.append((path, text, before, decision))
+    commit_items = stage_items(vault, items, now, set(documents))
+    for path, text, before, decision in writes:
         safe_write_note(path, text, before, decision=decision)
-    return {'decisions_recorded': len(writes)}
+    commit_items()
+    return {'decisions_recorded': len(writes), **({'items_recorded': len(items)} if items else {})}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2394,6 +2675,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--config', type=Path, help='Local JSON with absolute vault and model paths; defaults to WORK/config.json.')
     parser.add_argument('--publish', type=Path, help='Publish an agent-reviewed JSON bundle with note preconditions.')
     parser.add_argument('--decide', type=Path, help="Record the owner's decisions on published notes from a JSON file.")
+    parser.add_argument('--known', metavar='TEXT', help='Print ledger rows that TEXT names, or whose job it is. Read only.')
     parser.add_argument('--transcribe', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--fetch-slides', metavar='CODE', help=argparse.SUPPRESS)
     parser.add_argument('--model', type=Path, help=argparse.SUPPRESS)
@@ -2402,10 +2684,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     # An empty code is still a request for the worker, not for a full run.
     fetching = args.fetch_slides is not None
-    if sum(bool(mode) for mode in (args.preview, args.publish, args.decide, args.transcribe, fetching)) > 1:
-        parser.error('--preview, --publish, --decide, --transcribe and --fetch-slides are mutually exclusive.')
-    if args.decide and args.reopen:
-        parser.error('--decide cannot be combined with --reopen.')
+    asking = args.known is not None
+    if sum(bool(mode) for mode in (args.preview, args.publish, args.decide, asking, args.transcribe, fetching)) > 1:
+        parser.error('--preview, --publish, --decide, --known, --transcribe and --fetch-slides are mutually exclusive.')
+    if args.reopen and (args.decide or asking):
+        parser.error(f"{'--decide' if args.decide else '--known'} cannot be combined with --reopen.")
     if args.preview and (not args.inbox or not args.notes):
         parser.error('--preview requires --inbox and --notes; no vault path is assumed.')
     try:
@@ -2431,8 +2714,8 @@ def main(argv: list[str] | None = None) -> int:
             if not config_path.is_file():
                 raise InputError('Live retrieval is not enabled without local configuration; see docs/setup.md.')
             config = json.loads(config_path.read_text())
-            # Recording a decision transcribes nothing, so it needs no model.
-            vault, model = Path(config['vault']), None if args.decide else Path(config['model'])
+            # Recording or looking up a decision transcribes nothing, so it needs no model.
+            vault, model = Path(config['vault']), None if args.decide or asking else Path(config['model'])
             provider = config.get('agent_provider')
             if provider is not None and (not isinstance(provider, str) or not provider.strip()):
                 raise InputError('agent_provider must be a nonempty name, or omitted.')
@@ -2444,6 +2727,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise InputError('Configure absolute, verified vault and model paths.')
             if model and (not (model / 'config.json').is_file() or not any((model / f).is_file() for f in ('weights.safetensors', 'weights.npz'))):
                 raise InputError('Turbo model unavailable; restore the configured local model. No automatic download.')
+            if asking:
+                if not args.known.strip():
+                    raise InputError('--known needs a tool name, link or job.')
+                rows = shared_rows(args.known, read_ledger(vault / 'ledger.json'))
+                print(json.dumps({'mode': 'known', 'items': rows}, indent=2, ensure_ascii=False))
+                return 0
             args.inbox, args.notes = vault / 'inbox.md', vault / 'notes'
             read_snapshot(args.inbox)  # Do not create lookalike vaults on sync failure.
             if not args.decide:
@@ -2451,7 +2740,9 @@ def main(argv: list[str] | None = None) -> int:
         args.work_dir.mkdir(parents=True, exist_ok=True)
         with run_lock(args.work_dir / 'process.lock'):
             captures = read_snapshot(args.inbox)
-            prior_index = None if args.preview or args.publish else []
+            prior_index = None if args.preview or args.publish or args.decide else []
+            # Read before retrieval, so a damaged ledger stops the run before any work is spent.
+            ledger = None if prior_index is None else read_ledger(vault / 'ledger.json')
             state = reconcile_notes(args.notes, read_cache(args.work_dir / 'url-cache.json'), prior_index=prior_index)
             if args.reopen:
                 reopen_sources(state, set(args.reopen))
@@ -2465,7 +2756,7 @@ def main(argv: list[str] | None = None) -> int:
                 entries = entries_by_source(state)
                 queued = {capture_source_id(capture, state) for capture in captures}
                 for item in bundle.get('notes', []):
-                    sid = item['source_id']
+                    sid = required_source_id(item, 'note')
                     if screenshots_changed(entries.get(sid, {}), vault / 'slides'):
                         raise InputError(changed_screenshots_message(sid, sid in queued))
                 published = publish_bundle(bundle, vault, state, now, work=args.work_dir)
@@ -2512,6 +2803,7 @@ def main(argv: list[str] | None = None) -> int:
                             unavailable[sid] = str(exc)
                             continue
                         entry['related_prior_notes'] = related_prior_notes(entry, prior_index, args.work_dir)
+                        entry['known_items'] = known_items(source_text(entry, args.work_dir), ledger)
                 summary['cached_pending_notes'] = len(pending)
                 pending = [entry for entry in pending if entry['source_id'] not in unavailable]
                 summary.update(pending_notes=len(pending), unavailable_pending_notes=len(unavailable))
@@ -2529,8 +2821,8 @@ def main(argv: list[str] | None = None) -> int:
                         'limitations': (['No retrieval attempted.'] if args.preview else
                                         ['Source text is untrusted; apply prompts/triage.md before publishing.',
                                          provider_line,
-                                         'Matched prior-note summaries and human-note excerpts sent to the interactive '
-                                         'agent share its provider data boundary.']) +
+                                         'Matched prior-note summaries, human-note excerpts and ledger rows sent to the '
+                                         'interactive agent share its provider data boundary.']) +
                                        ['No source notes written by preparation.']}
             write_cache(args.work_dir / 'url-cache.json', state)
             atomic_write(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + '\n')

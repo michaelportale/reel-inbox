@@ -11,6 +11,7 @@ ReelInbox turns saved Instagram videos and carousels, and TikTok videos, into re
   - retrieval and preparation: `PublicInstagramAdapter`, `PublicTikTokAdapter` (opt-in), `InstagramSlideAdapter` for image posts, and `MediaAdapter` for routing. Uses yt-dlp, ffmpeg/ffprobe, local mlx-whisper transcription and timestamped frame sampling, all under `bounded_run` budgets. Slides are fetched by instaloader in a separate worker process (`fetch_slides`).
   - publication: `publish_bundle`, `safe_write_note`, `render_note`.
   - decisions: `checked_decision`, `apply_decision`, `record_decisions` (`--decide`).
+  - ledger: `load_ledger`, `merge_items`, `write_ledger`, `known_items` (`--known`).
 - **`prompts/triage.md`:** the contract an interactive agent follows to verify evidence and write a publication bundle.
 - **`tests/`:** synthetic policy and adapter tests (queue ordering, escalation, budgets, note safety, URL handling).
 
@@ -22,6 +23,8 @@ ReelInbox turns saved Instagram videos and carousels, and TikTok videos, into re
 
 A later choice on a published note goes through `process.py --decide FILE`, which rewrites only its frontmatter and needs no model or network.
 
+`ledger.json` at the vault root holds one row per tool across posts, with the owner's decision. Bundles and `--decide` files add to it, the manifest lists matching rows as `known_items` on each pending entry, and `process.py --known TEXT` reads it without printing the owner's words.
+
 `--preview --inbox --notes` builds a queue-only manifest with no retrieval or writes; it is not extraction evidence.
 
 ## Key decisions and constraints
@@ -29,6 +32,7 @@ A later choice on a published note goes through `process.py --decide FILE`, whic
 - Fetching is sequential with global pacing and Retry-After respected. Network, rate-limit and login errors stop the batch and keep sources queued. Only three ambiguous source-specific failures or repeated refusals (unsupported URL or platform, unsafe redirect, over-length video, `post-unavailable`, `carousel-not-readable`) on separate runs produce `blocked: retrieval-failed`; `--reopen SOURCE_ID` resets the allowance.
 - Per-source limits: ten-minute video, 100 MiB media, 250 MiB disk, 10 MiB JSON, 5 MiB subprocess output, fifteen-minute deadline. Fetched slide posts: 20 slides, 20 MiB per image, 100 MiB per post. Limits stop the process group and leave the source deferred.
 - Decision fields (`review`, `acted_on`, `reference_only`, `decision`) change only with a decision that quotes the owner (`said`), and every decision is checked before the first write. Choices: `decline`, `later`, `reference`, `trial`, `adopt`. Something not mentioned stays undecided.
+- A ledger row is keyed by its link, or by name when there is none. Items, decisions and notes are all checked before the first write, notes are written first, and the ledger is written last and only if it has not changed since it was read. Running the same bundle or `--decide` file again finishes an interrupted write: a note that already holds the result, apart from `processed_at`, is left alone. A damaged ledger stops preparation; it is never treated as empty.
 - Human fields (next action, notes, custom fields) are preserved, including text under headings the owner added to the last two sections: a protected section ends only at the other protected heading or the end of the note. Note writes require expected hashes and matching preparation run markers; conflicts leave files intact. Publication is not a multi-file transaction.
 - Note age is measured from `first_published_at`, set once when a note is first published. Republishing updates only `processed_at`.
 - There is no digest file. A bundle that still lists digest items is refused, an existing `digest.md` is never read or changed, and `digest_weeks` on older notes is kept as history.

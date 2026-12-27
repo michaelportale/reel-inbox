@@ -37,7 +37,7 @@ Capture log — do not edit by hand; use source notes for decisions.
 
 This is a synthetic format example. Legacy tab separators are also supported. Optional context can follow another separator. Display capture success only after the local append; local success does not confirm Mac receipt. Test offline capture and subsequent sync on the actual devices.
 
-Only the Shortcut writes inbox rows. Generated source notes live in `notes/`; human relevance context belongs in local `profile.md`. Carousel screenshots go in `slides/`, described under [Instagram carousels](#instagram-carousels).
+Only the Shortcut writes inbox rows. Generated source notes live in `notes/`, and `ledger.json` keeps one row per tool; human relevance context belongs in local `profile.md`. Carousel screenshots go in `slides/`, described under [Instagram carousels](#instagram-carousels).
 
 Create ignored `.work/config.json` with absolute confirmed paths:
 
@@ -63,9 +63,17 @@ This config selects directories; it does not grant filesystem permissions or dis
 
 Apply `prompts/triage.md` between those commands, including its review conversation. To record a choice on a published note later, run `.venv/bin/python process.py --decide .work/decisions.json`. It uses the configured vault and needs no model or network.
 
+The same file can record tools in `items`. To ask what has been decided, from this project or another one:
+
+```sh
+.venv/bin/python process.py --known "code review"
+```
+
+It prints the ledger rows whose tool the text names, or whose job it is, without the owner's quoted words. It reads only. If `ledger.json` is reported as unreadable, keep the file, repair the JSON or restore it from sync history, and run again.
+
 Preparation produces a unique manifest in `.work/` with `mode: prepared-evidence`. The publication bundle is trusted agent-authored data, never source-supplied instructions.
 
-Prepared items can include up to five related notes from the configured vault's `notes/` directory. Matching runs locally. Triage can use the linked filename, claim, artifact references and prior review decision to explain a repeat or contradiction. Matched excerpts, including nonempty Human notes, are sent to the interactive provider when included in model context. Keep manifests in the ignored work directory. Review decisions remain in the individual source notes.
+Prepared items can include up to five related notes from the configured vault's `notes/` directory. Matching runs locally. Triage can use the linked filename, claim, artifact references and prior review decision to explain a repeat or contradiction. Matched excerpts, including nonempty Human notes, are sent to the interactive provider when included in model context. Keep manifests in the ignored work directory. Review decisions remain in the individual source notes, and decisions about single tools in `ledger.json`. Matched ledger rows, including the owner's quoted words, are also sent to the interactive provider.
 
 Each successful publication prints a status summary with kept-pending, later and unreviewed counts, reasons for waiting, blocked sources and the share of known media classified as carousel or mixed. The agent reports it in chat.
 
