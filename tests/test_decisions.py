@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 import process as p
+from test_process import capture, entry
 
 FIXTURE = json.loads((Path(__file__).resolve().parent.parent / 'examples' / 'fixture.json').read_text(encoding='utf-8'))
 NOW = datetime.fromisoformat(FIXTURE['now'])
@@ -44,8 +45,7 @@ class DecisionTests(unittest.TestCase):
         return item
 
     def publish_items(self, *items, now=NOW):
-        p.publish_bundle({'notes': list(items), 'digest_expected_sha256': self.sha(self.vault / 'digest.md')},
-                         self.vault, self.cache, now)
+        p.publish_bundle({'notes': list(items)}, self.vault, self.cache, now)
 
     def meta(self, sid=SID):
         return p.parse_note(self.path(sid).read_text(encoding='utf-8'))['metadata']
@@ -63,6 +63,76 @@ class DecisionTests(unittest.TestCase):
 
     def snapshot(self):
         return {path.name: path.read_bytes() for path in self.notes.glob('*.md')}
+
+    def test_publishing_never_touches_an_existing_digest(self):
+        digest = self.vault / 'digest.md'
+        digest.write_text('old digest')
+        self.publish()
+        # An empty list and a leftover precondition from an old bundle are ignored.
+        p.publish_bundle({'notes': [self.item()], 'digest': [], 'digest_expected_sha256': '0' * 64},
+                         self.vault, self.cache, NOW)
+        self.assertEqual(digest.read_text(), 'old digest')
+
+    def test_publishing_creates_no_digest(self):
+        self.publish()
+        self.assertFalse((self.vault / 'digest.md').exists())
+
+    def test_bundle_with_digest_items_is_refused_before_any_write(self):
+        with self.assertRaisesRegex(p.InputError, 'digest was retired'):
+            p.publish_bundle({'notes': [self.item()], 'digest': [{'source_id': SID}]},
+                             self.vault, self.cache, NOW)
+        self.assertEqual(list(self.notes.glob('*.md')), [])
+        self.assertFalse((self.vault / 'digest.md').exists())
+
+    def test_old_digest_weeks_survive_and_new_notes_have_none(self):
+        self.assertNotIn('digest_weeks', self.publish())
+        text = self.path().read_text(encoding='utf-8')
+        old = text.replace('reference_only: false\n', "reference_only: false\ndigest_weeks:\n- 2026-W41\n")
+        self.path().write_text(old, encoding='utf-8')
+        self.assertEqual(self.publish(now=NOW + timedelta(days=3))['digest_weeks'], ['2026-W41'])
+        self.decide(self.choice('adopt'))
+        self.assertEqual(self.meta()['digest_weeks'], ['2026-W41'])
+        current = self.path().read_text(encoding='utf-8')
+        for lost in ('digest_weeks: []\n', ''):
+            with self.assertRaises(p.ConflictError):
+                p.safe_write_note(self.path(), current.replace('digest_weeks:\n- 2026-W41\n', lost), current)
+        for bad in ('digest_weeks: 2026-W41\n', 'digest_weeks:\n- 2026-W99\n',
+                    'digest_weeks:\n- 2026-W41\n- 2026-W41\n', 'digest_weeks:\n'):
+            with self.assertRaises(p.InputError, msg=bad):
+                p.parse_note(current.replace('digest_weeks:\n- 2026-W41\n', bad))
+
+    def test_direct_call_rejects_malformed_inbox_before_note_writes(self):
+        self.publish()
+        before = self.snapshot()
+        (self.vault / 'inbox.md').write_text('offloaded or corrupt')
+        with self.assertRaises(p.InputError):
+            self.publish_items(self.item(), self.item(OTHER))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_publish_command_reports_waiting_reasons_from_the_snapshot(self):
+        work, model = self.root / 'work', self.root / 'model'
+        work.mkdir()
+        model.mkdir()
+        (model / 'config.json').write_text('{}')
+        (model / 'weights.npz').touch()
+        (work / 'config.json').write_text(json.dumps({'vault': str(self.vault), 'model': str(model)}))
+        login, fresh = capture('Login'), capture('Fresh')
+        state = p.new_cache()
+        p.save_entry(state, entry(login, temporary_reason='login'))
+        p.write_cache(work / 'url-cache.json', state)
+        (self.vault / 'inbox.md').write_text(p.HEADER + '\n' + ''.join(
+            c['saved_at'] + ' | ' + c['original_url'] + '\n' for c in (fresh, login, login)))
+        bundle = work / 'bundle.json'
+        bundle.write_text('{"notes":[]}')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(p.main(['--publish', str(bundle), '--work-dir', str(work)]), 0)
+        result = json.loads(out.getvalue())
+        self.assertEqual((result['mode'], result['notes_written']), ('published', 0))
+        summary = result['summary']
+        self.assertEqual((summary['waiting'], summary['later']), (2, 0))
+        self.assertEqual(summary['waiting_reasons'], {'login': 1, 'never-attempted': 1})
+        self.assertEqual(list(self.notes.glob('*.md')), [])
 
     def test_each_choice_sets_the_note_fields(self):
         for choice, review, reference in (('decline', 'skip', False), ('later', 'later', False),

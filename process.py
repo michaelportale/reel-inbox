@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 from typing import Callable
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit, urljoin
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit, urljoin
 import socket
 import ssl
 import ipaddress
@@ -822,7 +822,7 @@ def parse_note(text: str) -> dict:
         if decision.get('used_on') is not None:
             real_day(decision['used_on'])
     required = {'source_id', 'source_url', 'saved_at', 'processed_at', 'status',
-                'blocked_reason', 'review', 'acted_on', 'reference_only', 'digest_weeks'}
+                'blocked_reason', 'review', 'acted_on', 'reference_only'}
     if required - metadata.keys():
         raise InputError('Note missing fields: ' + ', '.join(sorted(required - metadata.keys())))
     if metadata['status'] not in TERMINAL or metadata['review'] not in {'new', 'keep', 'skip', 'later'}:
@@ -841,10 +841,13 @@ def parse_note(text: str) -> dict:
             date.fromisoformat(metadata['acted_on'])
         except (TypeError, ValueError) as exc:
             raise InputError('acted_on must be null or an absolute YYYY-MM-DD date.') from exc
-    if not isinstance(metadata['digest_weeks'], list) or any(not valid_week(w) for w in metadata['digest_weeks']):
-        raise InputError('digest_weeks must be a list of ISO week IDs.')
-    if len(set(metadata['digest_weeks'])) != len(metadata['digest_weeks']):
-        raise InputError('digest_weeks contains duplicates; preserve the note for review.')
+    # Only notes from the retired weekly digest carry this; it stays as history.
+    if 'digest_weeks' in metadata:
+        weeks = metadata['digest_weeks']
+        if not isinstance(weeks, list) or any(not valid_week(w) for w in weeks):
+            raise InputError('digest_weeks must be a list of ISO week IDs.')
+        if len(set(weeks)) != len(weeks):
+            raise InputError('digest_weeks contains duplicates; preserve the note for review.')
     urls = metadata.get('source_urls', [metadata['source_url']])
     if not isinstance(urls, list) or not urls or metadata['source_url'] not in urls:
         raise InputError('source_urls must include the primary original URL.')
@@ -1218,13 +1221,11 @@ def safe_write_note(path: Path, text: str, expected_text: str | None, *, decisio
     if expected_text is not None:
         previous = parse_note(expected_text)
         old, new = previous['metadata'], proposed['metadata']
-        agent_fields = {'processed_at', 'status', 'blocked_reason', 'digest_weeks', 'source_urls', 'preparation_run_id'} | MEDIA_FIELDS
+        agent_fields = {'processed_at', 'status', 'blocked_reason', 'source_urls', 'preparation_run_id'} | MEDIA_FIELDS
         allowed = apply_decision(old, decision) if decision else old
         for field in dict.fromkeys([*old, *DECISION_FIELDS]):
             if field not in agent_fields and new.get(field) != allowed.get(field):
                 raise ConflictError(f'Would alter preserved note field: {field}.')
-        if not set(old['digest_weeks']).issubset(new['digest_weeks']):
-            raise ConflictError('Would erase digest history.')
         if any(record not in new.get('media_kind_history', []) for record in old.get('media_kind_history', [])):
             raise ConflictError('Would erase media evidence history.')
         if old.get('media_kind_evidence', {}).get('origin') == 'user-confirmed':
@@ -1256,42 +1257,19 @@ def valid_week(value: str) -> bool:
         return False
 
 
-def iso_week(value: datetime) -> str:
-    year, week, _ = value.isocalendar()
-    return f'{year}-W{week:02}'
-
-
-def digest_eligible(note: dict, week: str) -> bool:
-    if not valid_week(week):
-        raise InputError('Invalid ISO week ID.')
-    weeks = set(note.get('digest_weeks', []))
-    return (note['status'] in {'ready', 'partial'} and note['review'] == 'new'
-            and (week in weeks or len(weeks) < 2))
-
-
-def record_digest_week(note: dict, week: str) -> dict:
-    if not digest_eligible(note, week):
-        raise InputError('This note is not eligible for automatic digest resurfacing.')
-    result = copy.deepcopy(note)
-    result['digest_weeks'] = list(dict.fromkeys(result.get('digest_weeks', []) + [week]))
-    return result
-
-
 def kept_pending(note: dict) -> bool:
     return (note['review'] == 'keep' and not note.get('acted_on')
             and note.get('reference_only') is False and note['status'] != 'blocked')
 
 
-def review_counts(notes: list[dict], week: str) -> dict:
+def review_counts(notes: list[dict]) -> dict:
     return {'kept_pending': sum(kept_pending(n) for n in notes),
             'later': sum(n['review'] == 'later' for n in notes),
-            'unreviewed': sum(n['review'] == 'new' for n in notes),
-            'exhausted_unreviewed': sum(n['review'] == 'new' and len(n['digest_weeks']) >= 2
-                                       and week not in n['digest_weeks'] for n in notes)}
+            'unreviewed': sum(n['review'] == 'new' for n in notes)}
 
 
-def note_counts(notes_dir: Path, week: str) -> dict:
-    return review_counts([read_note(path)['metadata'] for path in notes_dir.glob('*.md')], week)
+def note_counts(notes_dir: Path) -> dict:
+    return review_counts([read_note(path)['metadata'] for path in notes_dir.glob('*.md')])
 
 
 def pending_notes(cache: dict) -> list[dict]:
@@ -2297,8 +2275,12 @@ def checked_existing(path: Path, expected: str | None) -> str | None:
     return None
 
 
-def render_note(metadata: dict, title: str, sections: dict, previous: str | None = None) -> str:
+def note_document(metadata: dict, body: str) -> str:
     import yaml
+    return '---\n' + yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True) + '---\n' + body
+
+
+def render_note(metadata: dict, title: str, sections: dict, previous: str | None = None) -> str:
     if '\n' in title:
         raise InputError('Note title must be one line.')
     body = '# ' + title + '\n\n'
@@ -2309,69 +2291,23 @@ def render_note(metadata: dict, title: str, sections: dict, previous: str | None
         if not body.endswith('\n'):
             body += '\n'  # A note may end without one, and its last section need not be written last.
         body += protected.get(heading, f'## {heading}\n\n{sections.get(key, "")}\n\n')
-    return '---\n' + yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True) + '---\n' + body
+    return note_document(metadata, body)
 
 
-def digest_note_link(path: Path, document: dict) -> str:
-    heading = re.search(r'^# (.+)$', document['body'], re.MULTILINE)
-    title = ' '.join((heading[1] if heading else path.stem).splitlines())
-    title = title.replace('|', '—').replace('[', '').replace(']', '')
-    if any(c in path.stem for c in '#^|[]\r\n'):
-        return f'[{title}](notes/{quote(path.name, safe="")})'
-    return f'[[notes/{path.stem}|{title}]]'
-
-
-def digest_status(documents: dict, week: str, captures: list[dict] | None, cache: dict) -> list[str]:
-    reviews = review_counts([doc['metadata'] for _, doc in documents.values()], week)
-    kept = f"{reviews['kept_pending']} kept pending"
-    if 0 < reviews['kept_pending'] <= 5:
-        links = [digest_note_link(path, doc) for path, doc in sorted(documents.values(), key=lambda pair: pair[0])
-                 if kept_pending(doc['metadata'])]
-        kept += ' (' + ', '.join(links) + ')'
-    queue = summarize(captures or [], cache)
-    waiting = 'Waiting count unavailable (no capture snapshot).'
-    if captures is not None:
-        reasons = queue['waiting_reasons']
-        waiting = f"{queue['waiting']} waiting"
-        if reasons:
-            waiting += ' (' + ', '.join(f'{count} {reason}' for reason, count in sorted(reasons.items())) + ')'
-        waiting += '.'
-        if 'login' in reasons:
-            waiting += ' ' + LOGIN_MESSAGE
-    share = queue['carousel_share_known_media']
-    media = 'Carousel share unavailable (no known media types).'
-    if share is not None:
-        media = (f"Carousel or mixed posts account for {queue['carousel_sources']} of "
-                 f"{queue['known_media_sources']} known media sources ({share:.1%}).")
-    return ['## Status', '',
-            f"- {kept}, {reviews['later']} later, {reviews['exhausted_unreviewed']} unreviewed after two digest weeks.",
-            f"- {waiting}", f"- {queue['blocked']} blocked ({queue['not_video']} not-video).", f'- {media}', '']
-
-
-def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, captures: list[dict] | None = None,
-                   *, work: Path | None = None) -> dict:
+def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, work: Path | None = None) -> dict:
     """Publish a trusted agent-authored review, never a source-supplied bundle.
 
-    Preconditions for all paths are checked before writing any note. Digest history
-    is written to notes first, so interrupted publication can be safely regenerated.
+    Preconditions for all notes are checked before writing any of them.
     """
-    from zoneinfo import ZoneInfo
-    week = iso_week(now.astimezone(ZoneInfo('America/New_York')))
+    if bundle.get('digest'):
+        raise InputError('The weekly digest was retired; remove "digest" from the bundle.')
     notes_dir = vault / 'notes'
-    digest_path = vault / 'digest.md'
-    if captures is None and (vault / 'inbox.md').exists():
-        captures = read_snapshot(vault / 'inbox.md')
-    digest_before = checked_existing(digest_path, bundle.get('digest_expected_sha256'))
-    requested = bundle.get('digest', [])
-    if len(requested) > 3 or len({d['source_id'] for d in requested}) != len(requested):
-        raise InputError('Digest must contain at most three distinct sources.')
+    if (vault / 'inbox.md').exists():
+        read_snapshot(vault / 'inbox.md')  # A sync failure must stop the publish before any note is written.
     decisions = {item['source_id']: checked_decision(item['decision'], now)
                  for item in bundle.get('notes', []) if item.get('decision') is not None}
     entries = entries_by_source(cache)
-    documents, writes = {}, {}
-    for path in notes_dir.glob('*.md'):
-        doc = read_note(path)
-        documents[doc['metadata']['source_id']] = (path, doc)
+    writes = {}
     seen = set()
     for item in bundle.get('notes', []):
         sid = item['source_id']
@@ -2395,7 +2331,7 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, captur
             metadata = {'source_id': sid, 'source_url': entry['source_urls'][0],
                         'source_urls': entry['source_urls'], 'saved_at': entry['saved_at'],
                         'first_published_at': now.isoformat(), 'review': 'new', 'acted_on': None,
-                        'reference_only': False, 'digest_weeks': []}
+                        'reference_only': False}
         metadata.update(processed_at=now.isoformat(), status=entry['outcome'],
                         blocked_reason=entry.get('blocked_reason'), preparation_run_id=entry['preparation_run_id'])
         merge_media_metadata(metadata, entry)
@@ -2403,41 +2339,11 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, captur
         if sid in decisions:
             metadata = apply_decision(metadata, decisions[sid])
         text = render_note(metadata, item['title'], item, before)
-        document = parse_note(text)
+        parse_note(text)
         writes[sid] = (path, before, text)
-        documents[sid] = (path, document)
-    for item in requested:
-        sid = item['source_id']
-        if sid not in documents:
-            raise InputError('Digest source has no note.')
-        path, note = documents[sid]
-        updated = record_digest_week(note['metadata'], week)
-        import yaml
-        after = '---\n' + yaml.safe_dump(updated, sort_keys=False, allow_unicode=True) + '---\n' + note['body']
-        before = writes[sid][1] if sid in writes else note['text']
-        writes[sid] = (path, before, after)
-        documents[sid] = (path, {**note, 'text': after, 'metadata': updated})
-    lines = [f'# ReelInbox — {week}', '', 'Up to three items worth your attention. Decisions live in the source notes.', '']
-    for item in requested:
-        path, document = documents[item['source_id']]
-        lines += [f'## {digest_note_link(path, document)}', '', f"{item['benefit']}", '',
-                  f"**Effort / prerequisite:** {item['effort']}", '',
-                  f"**Uncertainty:** {item['uncertainty']}", '', f"**Next action:** {item['next_action']}", '']
-    if not requested:
-        lines += ['No new recommendations in this digest.', '']
-    lines += digest_status(documents, week, captures, cache)
     for sid, (path, before, after) in writes.items():
         safe_write_note(path, after, before, decision=decisions.get(sid))
-    # Re-check the digest after note writes. On conflict, preserve it; week updates
-    # are idempotent and a later agent can regenerate without another appearance.
-    checked_existing(digest_path, bundle.get('digest_expected_sha256'))
-    text = '\n'.join(lines)
-    if digest_before is None:
-        with digest_path.open('x', encoding='utf-8') as handle:
-            handle.write(text)
-    else:
-        atomic_write(digest_path, text)
-    return {'notes_written': len(writes), 'digest_items': len(requested), 'week': week}
+    return {'notes_written': len(writes)}
 
 
 def record_decisions(payload: dict, vault: Path, now: datetime) -> dict:
@@ -2445,7 +2351,6 @@ def record_decisions(payload: dict, vault: Path, now: datetime) -> dict:
 
     Every decision and note hash is checked before the first write.
     """
-    import yaml
     items = payload.get('decisions') if isinstance(payload, dict) else None
     if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
         raise InputError('Provide a nonempty list of decisions.')
@@ -2470,7 +2375,7 @@ def record_decisions(payload: dict, vault: Path, now: datetime) -> dict:
             raise ConflictError('Note destination is outside the configured notes directory.')
         before = checked_existing(path, item.get('expected_sha256'))
         metadata = apply_decision(document['metadata'], decision)
-        text = '---\n' + yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True) + '---\n' + document['body']
+        text = note_document(metadata, document['body'])
         parse_note(text)
         writes[sid] = (path, text, before, decision)
     for path, text, before, decision in writes.values():
@@ -2487,7 +2392,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--notes', type=Path, help='Explicit existing source-note directory (read only in preview).')
     parser.add_argument('--work-dir', type=Path, default=Path(__file__).resolve().parent / '.work')
     parser.add_argument('--config', type=Path, help='Local JSON with absolute vault and model paths; defaults to WORK/config.json.')
-    parser.add_argument('--publish', type=Path, help='Publish an agent-reviewed JSON bundle with note/digest preconditions.')
+    parser.add_argument('--publish', type=Path, help='Publish an agent-reviewed JSON bundle with note preconditions.')
     parser.add_argument('--decide', type=Path, help="Record the owner's decisions on published notes from a JSON file.")
     parser.add_argument('--transcribe', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--fetch-slides', metavar='CODE', help=argparse.SUPPRESS)
@@ -2555,20 +2460,18 @@ def main(argv: list[str] | None = None) -> int:
                 recorded = record_decisions(json.loads(args.decide.read_text()), vault, now)
                 print(json.dumps({'mode': 'decided', **recorded}, indent=2))
                 return 0
-            from zoneinfo import ZoneInfo
-            week = iso_week(now.astimezone(ZoneInfo('America/New_York')))
             if args.publish:
                 bundle = json.loads(args.publish.read_text())
                 entries = entries_by_source(state)
                 queued = {capture_source_id(capture, state) for capture in captures}
-                for item in [*bundle.get('notes', []), *bundle.get('digest', [])]:
+                for item in bundle.get('notes', []):
                     sid = item['source_id']
                     if screenshots_changed(entries.get(sid, {}), vault / 'slides'):
                         raise InputError(changed_screenshots_message(sid, sid in queued))
-                published = publish_bundle(bundle, vault, state, now, captures, work=args.work_dir)
+                published = publish_bundle(bundle, vault, state, now, work=args.work_dir)
                 state = reconcile_notes(args.notes, state)
                 write_cache(args.work_dir / 'url-cache.json', state)
-                print(json.dumps({'mode': 'published', **published, 'summary': {**summarize(captures, state), **note_counts(args.notes, week)}}, indent=2))
+                print(json.dumps({'mode': 'published', **published, 'summary': {**summarize(captures, state), **note_counts(args.notes)}}, indent=2))
                 return 0
             run_id = now.strftime('%Y%m%dT%H%M%SZ-') + uuid4().hex[:12]
             manifest_path = args.work_dir / f'manifest-{run_id}.json'
@@ -2594,7 +2497,7 @@ def main(argv: list[str] | None = None) -> int:
                 if unreadable:
                     batch['messages'].append(SLIDES_UNREADABLE_MESSAGE)
             pending = pending_notes(state)
-            summary = {**summarize(captures, state), **note_counts(args.notes, week)}
+            summary = {**summarize(captures, state), **note_counts(args.notes)}
             if prior_index is not None:
                 unavailable = {}
                 for entry in pending:
@@ -2628,7 +2531,7 @@ def main(argv: list[str] | None = None) -> int:
                                          provider_line,
                                          'Matched prior-note summaries and human-note excerpts sent to the interactive '
                                          'agent share its provider data boundary.']) +
-                                       ['No source notes or digest written by preparation.']}
+                                       ['No source notes written by preparation.']}
             write_cache(args.work_dir / 'url-cache.json', state)
             atomic_write(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + '\n')
             print(json.dumps(manifest, indent=2, ensure_ascii=False))

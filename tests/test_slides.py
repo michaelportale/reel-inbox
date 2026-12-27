@@ -1534,17 +1534,14 @@ class SlideCommandTests(unittest.TestCase):
         self.assertEqual((code, error), (0, ''))
         return json.loads(output)
 
-    def publish(self, *pending, digest=()):
+    def publish(self, *pending):
         """Publish what an agent would write for these prepared entries."""
         def current(path):
             return p.url_hash(path.read_text()) if path.exists() else None
-        bundle = {'digest_expected_sha256': current(self.vault / 'digest.md'),
-                  'notes': [{'source_id': entry['source_id'], 'preparation_run_id': entry['preparation_run_id'],
+        bundle = {'notes': [{'source_id': entry['source_id'], 'preparation_run_id': entry['preparation_run_id'],
                              'expected_sha256': current(self.notes / f"{entry['source_id']}.md"),
                              'title': 'Synthetic carousel', 'claim': 'Claim', 'verdict': 'Verdict',
-                             'artifacts': 'Slide 2', 'next_action': 'Try it.'} for entry in pending],
-                  'digest': [{'source_id': sid, 'benefit': 'Useful', 'effort': 'Ten minutes',
-                              'uncertainty': 'Untested', 'next_action': 'Try it'} for sid in digest]}
+                             'artifacts': 'Slide 2', 'next_action': 'Try it.'} for entry in pending]}
         path = self.work / 'bundle.json'
         path.write_text(json.dumps(bundle))
         return self.run_main('--publish', str(path))
@@ -1568,12 +1565,12 @@ class SlideCommandTests(unittest.TestCase):
         report = json.loads(Path(pending['assets']['ocr']).read_text())
         self.assertEqual([[line['text'] for line in row['lines']] for row in report['frames']],
                          [[], ['Synthetic slide text'], []])
-        code, _, error = self.publish(pending, digest=['instagram-Ab_1'])
+        code, output, error = self.publish(pending)
         self.assertEqual((code, error), (0, ''))
         note = p.read_note(self.notes / 'instagram-Ab_1.md')['metadata']
         self.assertEqual((note['status'], note['media_kind']), ('ready', 'carousel'))
-        self.assertIn('Carousel or mixed posts account for 1 of 1 known media sources',
-                      (self.vault / 'digest.md').read_text())
+        summary = json.loads(output)['summary']
+        self.assertEqual((summary['carousel_sources'], summary['known_media_sources']), (1, 1))
         self.assertEqual(self.inbox.read_bytes(), before)
         self.assertEqual(self.prepare()['pending_notes'], [])
         self.assertFalse(self.root.exists())

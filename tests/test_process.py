@@ -209,7 +209,7 @@ def note_text(sid='instagram-A', url='https://www.instagram.com/reel/A/', **chan
     meta = {'source_id': sid, 'source_url': url, 'source_urls': [url],
             'saved_at': '2026-10-01T09:00:00-04:00', 'processed_at': '2026-10-15T12:00:00Z',
             'status': 'ready', 'blocked_reason': None, 'review': 'new', 'acted_on': None,
-            'reference_only': False, 'digest_weeks': []}
+            'reference_only': False}
     meta.update(changes)
     # JSON scalar values are valid YAML and make fixtures independent of PyYAML.
     return '---\n' + ''.join(f'{k}: {json.dumps(v)}\n' for k, v in meta.items()) + \
@@ -255,7 +255,7 @@ class NoteTests(unittest.TestCase):
     def test_safe_update_rejects_intervening_edit_and_human_field_loss(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / 'a.md'
-            before = note_text(review='keep', digest_weeks=['2026-W40'])
+            before = note_text(review='keep')
             path.write_text(before)
             proposed = before.replace('Creator says X.', 'Creator says Y.')
             edited = before.replace('Keep my edit.', 'New human edit.')
@@ -291,19 +291,7 @@ class NoteTests(unittest.TestCase):
                 p.read_note(path)
 
 
-class DigestTests(unittest.TestCase):
-    def test_two_iso_weeks_and_same_week_regeneration(self):
-        note = {'status': 'ready', 'review': 'new', 'digest_weeks': []}
-        for week in ['2026-W40', '2026-W40', '2026-W41']:
-            self.assertTrue(p.digest_eligible(note, week))
-            note = p.record_digest_week(note, week)
-        self.assertEqual(note['digest_weeks'], ['2026-W40', '2026-W41'])
-        self.assertFalse(p.digest_eligible(note, '2026-W42'))
-        self.assertEqual(p.iso_week(datetime(2027, 1, 1, tzinfo=timezone.utc)), '2026-W53')
-        for review in ['keep', 'skip', 'later']:
-            self.assertFalse(p.digest_eligible({**note, 'review': review}, '2026-W41'))
-        self.assertFalse(p.digest_eligible({**note, 'status': 'blocked'}, '2026-W41'))
-
+class CountTests(unittest.TestCase):
     def test_kept_pending_uses_all_required_conditions(self):
         note = {'status': 'ready', 'review': 'keep', 'acted_on': None, 'reference_only': False}
         self.assertTrue(p.kept_pending(note))

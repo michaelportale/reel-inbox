@@ -1,7 +1,7 @@
 # Architecture
 
 ## Purpose
-ReelInbox turns saved Instagram videos and carousels, and TikTok videos, into reviewed Markdown notes in a local Obsidian vault, plus a weekly digest of at most three items. It is a personal, on-demand tool: no service, database, background agent or model API.
+ReelInbox turns saved Instagram videos and carousels, and TikTok videos, into reviewed Markdown notes in a local Obsidian vault. It is a personal, on-demand tool: no service, database, background agent or model API.
 
 ## Components
 - **Capture (external):** an iOS Shortcut appends `ISO timestamp | URL | optional context` to `inbox.md` in the vault. It is the only writer of the inbox; the processor only reads snapshots.
@@ -9,7 +9,7 @@ ReelInbox turns saved Instagram videos and carousels, and TikTok videos, into re
   - queue: `read_snapshot`, deduplication, `select_batch` (at most ten sources per run, never-attempted before retries, oldest first).
   - identity and cache: `parse_source_url`, `source_id`, short-link resolution, and `.work/url-cache.json`, which maps original URL hash to platform ID, note path, outcome and retry bookkeeping.
   - retrieval and preparation: `PublicInstagramAdapter`, `PublicTikTokAdapter` (opt-in), `InstagramSlideAdapter` for image posts, and `MediaAdapter` for routing. Uses yt-dlp, ffmpeg/ffprobe, local mlx-whisper transcription and timestamped frame sampling, all under `bounded_run` budgets. Slides are fetched by instaloader in a separate worker process (`fetch_slides`).
-  - publication: `publish_bundle`, `safe_write_note`, `render_note`, digest history.
+  - publication: `publish_bundle`, `safe_write_note`, `render_note`.
   - decisions: `checked_decision`, `apply_decision`, `record_decisions` (`--decide`).
 - **`prompts/triage.md`:** the contract an interactive agent follows to verify evidence and write a publication bundle.
 - **`tests/`:** synthetic policy and adapter tests (queue ordering, escalation, budgets, note safety, URL handling).
@@ -17,8 +17,8 @@ ReelInbox turns saved Instagram videos and carousels, and TikTok videos, into re
 ## Data flow
 1. Shortcut appends to `inbox.md`.
 2. `process.py` reads the inbox, reconciles source notes into the cache, selects a batch, resolves identity, then prepares evidence (media, transcript and frames, or slide images) under `.work/`. When a slide fetch fails and screenshots could help, it also creates an empty folder in the vault's `slides/`. It writes a `prepared-evidence` manifest and persists cache state after each source.
-3. An interactive agent applies `prompts/triage.md` to the manifest and briefs the owner in chat, then writes a JSON bundle (notes with any decisions, plus digest, with expected content hashes).
-4. `process.py --publish BUNDLE` checks preconditions, including that screenshots have not changed since preparation, writes notes, then digest history, then the digest, then reconciles the cache from matching notes.
+3. An interactive agent applies `prompts/triage.md` to the manifest and briefs the owner in chat, then writes a JSON bundle (notes with any decisions, with expected content hashes), and gives the run summary in chat.
+4. `process.py --publish BUNDLE` checks preconditions, including that screenshots have not changed since preparation, writes notes, then reconciles the cache from matching notes.
 
 A later choice on a published note goes through `process.py --decide FILE`, which rewrites only its frontmatter and needs no model or network.
 
@@ -31,7 +31,7 @@ A later choice on a published note goes through `process.py --decide FILE`, whic
 - Decision fields (`review`, `acted_on`, `reference_only`, `decision`) change only with a decision that quotes the owner (`said`), and every decision is checked before the first write. Choices: `decline`, `later`, `reference`, `trial`, `adopt`. Something not mentioned stays undecided.
 - Human fields (next action, notes, custom fields) are preserved, including text under headings the owner added to the last two sections: a protected section ends only at the other protected heading or the end of the note. Note writes require expected hashes and matching preparation run markers; conflicts leave files intact. Publication is not a multi-file transaction.
 - Note age is measured from `first_published_at`, set once when a note is first published. Republishing updates only `processed_at`.
-- Digest: each new item may appear in at most two distinct weekly digests; same-week regeneration is idempotent.
+- There is no digest file. A bundle that still lists digest items is refused, an existing `digest.md` is never read or changed, and `digest_weeks` on older notes is kept as history.
 - Instagram image posts have two ways in: a login-free fetch, or screenshots the user puts in the vault's `slides/` folder. If the folder already holds images when a save is prepared, they are used and nothing is fetched. The tool copies them and never changes the originals. A `slides/` folder that cannot be read counts as having no screenshots, so other saves carry on, and the run reports it.
 - `/p/` links try slides first, and `/reel/`, `/reels/` and `/tv/` links try video first. Each can fall back to the other path. A `/share/` link is resolved by yt-dlp and then handled like a `/reel/` link to that post. If yt-dlp finds no video and gives no post ID, the save closes as `not-video`. A `/p/` video whose download finished in an interrupted run resumes without a slide request.
 - A refused slide fetch (`carousel-fetch-unavailable`) never closes a save and does not stop the batch. After two different posts are refused in one run, that run makes no more slide fetches, and the saves it passes over wait as `carousel-fetch-skipped`. Waiting slide saves take turns by last attempt; a skip does not count as one. Once a save has taken a turn, later attempts that fail on the video path count too.

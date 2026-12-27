@@ -10,9 +10,9 @@ A manifest with `mode: preview-no-retrieval` is **not extraction evidence**. Nev
 
 Report entries in `unavailable_evidence` with their recovery instructions and continue with healthy `pending_notes`. An explicit reopen requests fresh evidence for that source.
 
-For each publication, create a new JSON bundle in `.work/` with `notes`, `digest`, and `digest_expected_sha256`. Each note item has `source_id`, `preparation_run_id`, `expected_sha256` (SHA256 of the exact current note text, or null for a new note), `title`, `claim`, `verdict`, `artifacts`, and `next_action`. Body fields are Markdown strings, with evidence cited by timestamp or slide number, and verification links. The note's outcome comes from its cached preparation, never from the bundle. Human fields, unknown frontmatter and existing Next action/Human notes sections are preserved by the publisher.
+For each publication, create a new JSON bundle in `.work/` with `notes`. Each note item has `source_id`, `preparation_run_id`, `expected_sha256` (SHA256 of the exact current note text, or null for a new note), `title`, `claim`, `verdict`, `artifacts`, and `next_action`. Body fields are Markdown strings, with evidence cited by timestamp or slide number, and verification links. The note's outcome comes from its cached preparation, never from the bundle. Human fields, unknown frontmatter and existing Next action/Human notes sections are preserved by the publisher.
 
-The digest list has at most three distinct eligible items, each with `source_id`, `benefit`, `effort`, `uncertainty`, and `next_action`. The digest precondition is the SHA256 of the current digest text, or null when absent. Read existing notes/digest before composing the bundle; do not silently refresh hashes to bypass a conflict. A note item may also carry `decision`; see Review conversation. Hold the review conversation, then run `.venv/bin/python process.py --publish .work/BUNDLE.json`. It checks preconditions, writes notes and digest history before the digest, then reconciles cache completion only from matching notes. A conflict leaves affected files intact; re-read and reconcile with the latest human edits. No API service or separate summarizer is involved.
+Read existing notes before composing the bundle; do not silently refresh hashes to bypass a conflict. A note item may also carry `decision`; see Review conversation. Hold the review conversation, then run `.venv/bin/python process.py --publish .work/BUNDLE.json`. It checks preconditions, writes notes, then reconciles cache completion only from matching notes. A conflict leaves affected files intact; re-read and reconcile with the latest human edits. No API service or separate summarizer is involved.
 
 ## Inputs and data boundary
 
@@ -153,7 +153,6 @@ blocked_reason: null
 review: new
 acted_on: null
 reference_only: false
-digest_weeks: []
 ---
 ```
 
@@ -171,22 +170,19 @@ Body headings:
 
 The user may add `## ` headings of their own inside the last two sections, or after them. The publisher keeps that text as part of the section it follows. Only `## Next action` and `## Human notes` start or end a protected section.
 
-Before changing an existing note's text, show a concise proposed-change summary. Re-read immediately before writing and compare with the version used during preparation. Use the script's `safe_write_note` helper, or apply the same checks: change `review`, `acted_on`, `reference_only` and `decision` only to record what the owner said, and preserve next action, human notes, digest history, original aliases and unknown custom fields. If any intervening change or ambiguity is observed, leave the note intact and report it. This reduces conflicts but is not an iCloud transaction guarantee.
+Before changing an existing note's text, show a concise proposed-change summary. Re-read immediately before writing and compare with the version used during preparation. Use the script's `safe_write_note` helper, or apply the same checks: change `review`, `acted_on`, `reference_only` and `decision` only to record what the owner said, and preserve next action, human notes, original aliases and unknown custom fields, including `digest_weeks` on older notes. If any intervening change or ambiguity is observed, leave the note intact and report it. This reduces conflicts but is not an iCloud transaction guarantee.
 
 Copy `preparation_run_id` exactly from the prepared entry into the note along with its outcome. Mark processed only after a valid note exists and the cached preparation is reflected in it. Human-only edits never acknowledge a pending preparation. Reconcile notes before selecting a later batch; cache loss must not discard decisions.
 
-## Digest and run summary
+## Run summary
 
-Refresh only after relevant note writes succeed. A digest may contain **zero to three** worthwhile items, each with benefit, effort/prerequisite, uncertainty, next action and note link. Do not use duplicate decision checkboxes in the digest.
+After publishing, give the summary in chat. Take the counts from the `summary` the command prints. Do not write it to a file in the vault.
 
-- Select recommendations from eligible new notes. The publisher adds a read-only status footer with kept-pending, later and exhausted counts, waiting reasons, blocked totals and the known-media carousel share. Footer links are for navigation and do not count as digest appearances. Keep decisions and next actions in source notes.
-- `new` items may surface in at most two distinct ISO weeks. Use the America/New_York calendar date; early January may belong to the preceding ISO year. Same-week regeneration does not add another appearance. Use `digest_eligible` and `record_digest_week`; preserve all prior history. Beyond two weeks, count unreviewed without resurfacing unless asked.
-- Write the week's history into source notes before publishing the digest. If a note conflicts, exclude it from this regeneration and report it. An interrupted run can safely regenerate within the same week.
-- Count kept-pending only when review=keep, acted_on is empty, reference_only=false and status is not blocked. Use `kept_pending`.
+- Count kept-pending only when review=keep, acted_on is empty, reference_only=false and status is not blocked. `kept_pending` already applies this. Report it with the `later` and `unreviewed` counts, without listing old saves unless asked.
 - Report waiting/deferred with reasons, source-level blocked, and not-video separately. Show this-run outcomes and cumulative carousel/mixed count among sources with explicit known media kind (`carousel_share_known_media`); report unknown legacy types separately. The older `carousel_share` field is a compatibility metric based on terminal unsupported outcomes, not the authoritative media-kind share. Avoid counting URL aliases twice. Prepared evidence awaiting a note is not a completed useful note.
 
 Processing stays on demand. Do not create a service, background agent, processing schedule, remote repository or automatic cleanup policy.
 
 ## TikTok evidence
 
-TikTok videos follow the same evidence, note, verification and digest rules as Instagram videos. Preserve app-share URLs in source_urls and numeric tiktok-ID identities. A resolved short link establishes identity only. Brief text can fall between samples. Use the existing local video for a targeted frame check when the first evidence pass leaves a gap.
+TikTok videos follow the same evidence, note and verification rules as Instagram videos. Preserve app-share URLs in source_urls and numeric tiktok-ID identities. A resolved short link establishes identity only. Brief text can fall between samples. Use the existing local video for a targeted frame check when the first evidence pass leaves a gap.

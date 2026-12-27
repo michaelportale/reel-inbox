@@ -37,7 +37,7 @@ Capture log — do not edit by hand; use source notes for decisions.
 
 This is a synthetic format example. Legacy tab separators are also supported. Optional context can follow another separator. Display capture success only after the local append; local success does not confirm Mac receipt. Test offline capture and subsequent sync on the actual devices.
 
-Only the Shortcut writes inbox rows. Generated source notes live in `notes/`; human relevance context belongs in local `profile.md`; the digest is `digest.md`. Carousel screenshots go in `slides/`, described under [Instagram carousels](#instagram-carousels).
+Only the Shortcut writes inbox rows. Generated source notes live in `notes/`; human relevance context belongs in local `profile.md`. Carousel screenshots go in `slides/`, described under [Instagram carousels](#instagram-carousels).
 
 Create ignored `.work/config.json` with absolute confirmed paths:
 
@@ -67,7 +67,9 @@ Preparation produces a unique manifest in `.work/` with `mode: prepared-evidence
 
 Prepared items can include up to five related notes from the configured vault's `notes/` directory. Matching runs locally. Triage can use the linked filename, claim, artifact references and prior review decision to explain a repeat or contradiction. Matched excerpts, including nonempty Human notes, are sent to the interactive provider when included in model context. Keep manifests in the ignored work directory. Review decisions remain in the individual source notes.
 
-Each successful publication adds a status snapshot below the recommendations in `digest.md`, even when the bundle recommends zero items. It shows kept-pending, later and exhausted-unreviewed counts, reasons for waiting, blocked sources and the share of known media classified as carousel or mixed. Up to five kept-pending items get navigation links. Refresh the snapshot with the usual guarded publication workflow.
+Each successful publication prints a status summary with kept-pending, later and unreviewed counts, reasons for waiting, blocked sources and the share of known media classified as carousel or mixed. The agent reports it in chat.
+
+The weekly digest was retired. A `digest.md` left in the vault is no longer read or written, and you can keep or remove it.
 
 For a queue-only preview:
 
@@ -75,7 +77,7 @@ For a queue-only preview:
 .venv/bin/python process.py --preview --inbox /absolute/path/inbox.md --notes /absolute/path/notes
 ```
 
-Preview performs no retrieval or note/digest writes and is not extraction evidence. `--reopen SOURCE_ID` explicitly resets a source's preparation/retry allowance while preserving its note path and human decisions.
+Preview performs no retrieval or note writes and is not extraction evidence. `--reopen SOURCE_ID` explicitly resets a source's preparation/retry allowance while preserving its note path and human decisions.
 
 ## Recovery and limits
 
@@ -83,7 +85,7 @@ The adapter ignores external downloader configuration and uses no browser cookie
 
 Temporary network, rate-limit, login and sync failures stay queued. Generic public extraction errors do not establish usable authenticated access and therefore do not qualify for automatic source-failure escalation. Policy tests exercise qualified escalation using simulations.
 
-Note writes require expected content hashes and matching preparation run markers. Human decisions and protected sections survive refreshes; conflicts leave affected files intact. Digest history is written before the digest and is idempotent within a week. Publication is not a multi-file transaction.
+Note writes require expected content hashes and matching preparation run markers. Human decisions and protected sections survive refreshes; conflicts leave affected files intact. Publication is not a multi-file transaction.
 
 For OCR-backed preparations, the processor checks the stored report and frame hashes when offering pending evidence and before publishing the affected note. If a report or frame changed, the prepared manifest lists the source under `unavailable_evidence` with recovery instructions. Other healthy sources remain available. Restore the original assets or explicitly request a fresh preparation with `--reopen SOURCE_ID`.
 

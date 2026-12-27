@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-27 - Weekly digest retired
+- Why: decisions now happen in the conversation, and saves arrive slower than a weekly digest assumes.
+- The publisher no longer writes `digest.md`. A bundle that still lists digest items is refused before anything is written. An existing `digest.md` is never read or changed.
+- The counts it showed are in the `summary` that `--publish` prints, and the agent reports them in chat. The links to kept-pending notes and the count of saves unreviewed after two digest weeks are gone.
+- Older notes keep `digest_weeks`, which is still checked and cannot be changed. New notes do not get it.
+- Checked with synthetic tests only. Not tried on the real vault.
+
 ## 2026-12-27 - Decisions in the write-up
 - Why: recording a choice meant opening a note and filling in fields. The owner now says it in chat and the publisher writes it down.
 - A bundle note can carry a `decision`, and `process.py --decide FILE` records one on a published note without changing its text. Each keeps the owner's words and the date.

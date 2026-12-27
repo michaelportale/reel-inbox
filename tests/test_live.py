@@ -141,18 +141,13 @@ class PublishingTests(unittest.TestCase):
         self.bundle = {'notes': [{'source_id': 'instagram-A', 'preparation_run_id': 'prepare-1',
                                  'expected_sha256': None, 'title': 'Test reel', 'claim': 'Claim',
                                  'verdict': 'Qualified verdict', 'artifacts': 'Evidence at 00:10',
-                                 'next_action': 'Try a small experiment.'}],
-                       'digest': [{'source_id': 'instagram-A', 'benefit': 'Useful', 'effort': 'Ten minutes',
-                                   'uncertainty': 'Not benchmarked', 'next_action': 'Try it'}],
-                       'digest_expected_sha256': None}
+                                 'next_action': 'Try a small experiment.'}]}
 
-    def test_publishes_notes_before_digest_then_reconciliation_marks_processed(self):
+    def test_published_note_is_marked_processed_by_reconciliation(self):
         result = p.publish_bundle(self.bundle, self.vault, self.state, NOW)
         note = p.read_note(self.notes/'instagram-A.md')['metadata']
         self.assertEqual(note['preparation_run_id'], 'prepare-1')
         self.assertEqual(note['review'], 'new')
-        self.assertEqual(note['digest_weeks'], ['2026-W42'])
-        self.assertIn('[[notes/instagram-A|Test reel]]', (self.vault/'digest.md').read_text())
         reconciled = p.reconcile_notes(self.notes, self.state)
         self.assertTrue(p.entries_by_source(reconciled)['instagram-A']['processed'])
         self.assertEqual(result['notes_written'], 1)
@@ -163,12 +158,18 @@ class PublishingTests(unittest.TestCase):
             p.publish_bundle(self.bundle, self.vault, self.state, NOW)
         self.assertEqual(list(self.notes.iterdir()), [])
 
-    def test_stale_digest_and_note_preconditions_leave_existing_content_intact(self):
-        (self.vault/'digest.md').write_text('Human digest')
+    def test_stale_note_preconditions_leave_existing_content_intact(self):
+        path = self.notes/'instagram-A.md'
+        self.bundle['notes'][0]['expected_sha256'] = '0' * 64
         with self.assertRaises(p.ConflictError):
             p.publish_bundle(self.bundle, self.vault, self.state, NOW)
         self.assertEqual(list(self.notes.iterdir()), [])
-        self.assertEqual((self.vault/'digest.md').read_text(), 'Human digest')
+        path.write_text(note_text())
+        for stale in (None, '0' * 64):
+            self.bundle['notes'][0]['expected_sha256'] = stale
+            with self.assertRaises(p.ConflictError):
+                p.publish_bundle(self.bundle, self.vault, self.state, NOW)
+            self.assertEqual(path.read_text(), note_text())
 
     def test_refresh_preserves_unknown_metadata_and_human_sections(self):
         p.publish_bundle(self.bundle, self.vault, self.state, NOW)
@@ -177,8 +178,6 @@ class PublishingTests(unittest.TestCase):
         original = original.replace('source_id:', 'custom_field: personal\nsource_id:', 1)
         path.write_text(original)
         self.bundle['notes'][0].update(expected_sha256=p.url_hash(original), next_action='DO NOT REPLACE')
-        self.bundle['digest'] = []
-        self.bundle['digest_expected_sha256'] = p.url_hash((self.vault/'digest.md').read_text())
         p.publish_bundle(self.bundle, self.vault, self.state, NOW)
         updated = p.read_note(path)
         self.assertEqual(updated['metadata']['review'], 'keep')
@@ -188,9 +187,6 @@ class PublishingTests(unittest.TestCase):
     def republish(self, now):
         text = (self.notes/'instagram-A.md').read_text()
         self.bundle['notes'][0]['expected_sha256'] = p.url_hash(text)
-        self.bundle['digest'] = []
-        digest = self.vault/'digest.md'
-        self.bundle['digest_expected_sha256'] = p.url_hash(digest.read_text()) if digest.exists() else None
         p.publish_bundle(self.bundle, self.vault, self.state, now)
         return p.read_note(self.notes/'instagram-A.md')['metadata']
 
@@ -217,21 +213,13 @@ class PublishingTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(p.InputError):
                 p.parse_note(note_text(first_published_at=value))
 
-    def test_digest_rejects_more_than_three_and_ineligible_notes(self):
-        self.bundle['digest'] *= 4
-        with self.assertRaises(p.InputError):
-            p.publish_bundle(self.bundle, self.vault, self.state, NOW)
-        self.assertEqual(list(self.notes.iterdir()), [])
-
-    def test_note_counts_track_kept_and_exhausted_new(self):
+    def test_note_counts_track_kept_and_new(self):
         p.publish_bundle(self.bundle, self.vault, self.state, NOW)
         path = self.notes/'instagram-A.md'
         original = path.read_text()
+        self.assertEqual(p.note_counts(self.notes), {'kept_pending': 0, 'later': 0, 'unreviewed': 1})
         path.write_text(original.replace('review: new', 'review: keep'))
-        self.assertEqual(p.note_counts(self.notes, '2026-W44')['kept_pending'], 1)
-        path.write_text(original.replace('- 2026-W42', '- 2026-W42\n- 2026-W43'))
-        self.assertEqual(p.note_counts(self.notes, '2026-W44')['exhausted_unreviewed'], 1)
-        self.assertEqual(p.note_counts(self.notes, '2026-W43')['exhausted_unreviewed'], 0)
+        self.assertEqual(p.note_counts(self.notes), {'kept_pending': 1, 'later': 0, 'unreviewed': 0})
 
     def test_cli_modes_are_mutually_exclusive(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:

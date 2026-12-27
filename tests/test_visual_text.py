@@ -217,8 +217,7 @@ class VisualTextTests(unittest.TestCase):
         p.save_entry(cache, p.apply_result(p.initial_entry(capture), {'kind':'ready','assets':assets}, 'prep'))
         p.write_cache(self.root/'url-cache.json', cache)
         bundle = {'notes':[{'source_id':sid,'preparation_run_id':'prep','expected_sha256':None,
-                            'title':'A','claim':'claim','verdict':'test','artifacts':'fixture','next_action':'review'}],
-                  'digest':[],'digest_expected_sha256':None}
+                            'title':'A','claim':'claim','verdict':'test','artifacts':'fixture','next_action':'review'}]}
         review = self.root/'bundle.json'
         review.write_text(json.dumps(bundle))
         other = self.root/'other.json'
@@ -247,7 +246,6 @@ class VisualTextTests(unittest.TestCase):
                     self.assertEqual(p.main(['--work-dir',str(self.root),'--publish',str(review)]),2)
                 self.assertIn('--reopen instagram-A', errors.getvalue())
                 self.assertFalse(list(notes.iterdir()))
-                self.assertFalse((vault/'digest.md').exists())
                 ocr.write_bytes(good_ocr)
                 jpg.write_bytes(good_jpg)
         # A fresh healthy source must still return triage evidence alongside the damaged one.
@@ -268,6 +266,6 @@ class VisualTextTests(unittest.TestCase):
         retained = p.entries_by_source(p.read_cache(self.root/'url-cache.json'))[sid]
         self.assertFalse(retained['processed'])
         self.assertEqual(retained['assets'], assets)
-        # A digest-only publication does not touch unrelated pending evidence.
+        # A publication with no notes does not touch unrelated pending evidence.
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(p.main(['--work-dir',str(self.root),'--publish',str(other)]),0)

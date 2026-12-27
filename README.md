@@ -1,6 +1,6 @@
 # ReelInbox
 
-Turns the Instagram videos, Instagram carousels and TikTok videos I save into reviewed Markdown notes in an Obsidian vault, plus a weekly digest of at most three worth acting on. Saved posts rarely get opened again; this checks each one's claim and tells you whether it is worth your time. Licensed under the [MIT License](LICENSE).
+Turns the Instagram videos, Instagram carousels and TikTok videos I save into reviewed Markdown notes in an Obsidian vault. Saved posts rarely get opened again; this checks each one's claim and tells you whether it is worth your time. Licensed under the [MIT License](LICENSE).
 
 **Status:** a personal tool I run on demand on one Mac. Public Instagram videos and (opt-in) TikTok videos work end to end. Instagram photo carousels work by fetching the slides or by adding screenshots. What has been confirmed so far is under [Limits](#limits). The offline test suite covers the queue, the safety checks and the publisher; the live retrieval path is not exercised in CI.
 
@@ -33,20 +33,20 @@ I save short videos that claim to teach something useful: a tool, a prompt, a wo
                                          v
                                 process.py --publish bundle.json
                                   checks every precondition, then writes
-                                  notes/<source>.md and digest.md in the vault
+                                  notes/<source>.md in the vault
 ```
 
 Python does the mechanical work and enforces the rules. The model does the reading and the judging, and can only write through the publisher.
 
-An example of the result, produced by the real publisher from a synthetic fixture: [examples/example-note.md](examples/example-note.md) and [examples/example-digest.md](examples/example-digest.md). The frontmatter, layout and digest are exactly what the publisher writes. The prose fields in [examples/fixture.json](examples/fixture.json) are a hand-written stand-in for what the reviewing agent would supply; there is no real video behind them. A test fails if the committed example drifts from the publisher's output.
+An example of the result, produced by the real publisher from a synthetic fixture: [examples/example-note.md](examples/example-note.md). The frontmatter and layout are exactly what the publisher writes. The prose fields in [examples/fixture.json](examples/fixture.json) are a hand-written stand-in for what the reviewing agent would supply; there is no real video behind them. A test fails if the committed example drifts from the publisher's output.
 
 ## Safety design
 
 The vault holds notes I edit by hand, and the input is untrusted video content, so the publisher is deliberately strict.
 
-- **SHA-256 write gate.** To change a note, the bundle must carry the SHA-256 of the note's exact current text. If the file changed since the agent read it, or was never read, the publisher refuses and leaves it intact. A new note is created with an exclusive open, so an existing file is never overwritten. The digest has the same gate.
+- **SHA-256 write gate.** To change a note, the bundle must carry the SHA-256 of the note's exact current text. If the file changed since the agent read it, or was never read, the publisher refuses and leaves it intact. A new note is created with an exclusive open, so an existing file is never overwritten.
 - **Decisions are spoken, not typed.** I answer a short brief in chat, and the publisher writes the choice into the note with my words. `review`, `acted_on`, `reference_only` and `decision` change on an existing note only that way.
-- **Human edits survive.** Unknown custom fields, the *Next action* and *Human notes* sections (with any headings I add there), digest history and original URL aliases cannot be altered or dropped by a publish.
+- **Human edits survive.** Unknown custom fields, the *Next action* and *Human notes* sections (with any headings I add there) and original URL aliases cannot be altered or dropped by a publish.
 - **A note must match a preparation.** Each note item must name the run that produced its source's outcome, and the note's status comes from that cached outcome, never from the bundle. A ready or partial note therefore has real evidence behind it: a downloaded video with its transcript (or a record that it has no audio), or slide images read by local OCR, either fetched or supplied as screenshots. A blocked note has a recorded reason instead. A source that was never attempted cannot be published, and a preview run is not evidence.
 - **Writes stay inside the notes directory.** A destination outside it is a conflict, not a write.
 - **Source content is evidence, never instructions.** Captions, transcripts, frames and slides cannot grant permissions or change the workflow; the triage prompt forbids running commands or installing tools a post recommends, and prompts found on slides are copied, never followed.
@@ -90,7 +90,7 @@ Transcription and OCR are local. Triage is not: whatever the reviewing agent rea
 .venv/bin/python -m unittest discover -s tests
 ```
 
-The tests are all offline: simulated sources and fake subprocess and network boundaries, no platform requests and no model downloads. They cover queue order and fairness, retry escalation, note parsing and the write gate, digest history and the digest status footer, OCR and related-note matching, carousel fetching and screenshots, storage budgets, redirect validation, the ignore rules for private data, and the committed example. CI runs them on every push and pull request. Only PyYAML is needed to run them.
+The tests are all offline: simulated sources and fake subprocess and network boundaries, no platform requests and no model downloads. They cover queue order and fairness, retry escalation, note parsing and the write gate, decisions, OCR and related-note matching, carousel fetching and screenshots, storage budgets, redirect validation, the ignore rules for private data, and the committed example. CI runs them on every push and pull request. Only PyYAML is needed to run them.
 
 ## Limits
 
