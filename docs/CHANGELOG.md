@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-27 - Deferred carousel edge cases
+- Why: six narrow problems were left open when carousel support landed (issues 16 to 21). Each was reproduced with a failing test first.
+- Share links: a `/share/` link to a carousel is now read when yt-dlp can tell which post it leads to, and a share save that closed as `instagram-POST_ID` can be reopened. A link that gives no post ID still closes as `not-video`. Not tried with a real share link.
+- Clearer causes: a slide that cannot be written waits as `local-slide-write-error`. A post whose images OCR cannot read waits as `slide-images-unreadable` and gets a screenshot folder. An instaloader older than the pinned version is reported as `local-fetch-setup-error`, and nothing is requested.
+- A `/p/` video that was already downloaded resumes without asking Instagram for slides.
+- A `/reel/` save that once used slides keeps taking turns when later runs fail on the video path.
+- Changed screenshots no longer reset a save that has left the inbox. Its evidence is kept and reported as unavailable.
+- `waiting_slides` also lists saves whose folder could not be created, with `folder` set to null. A save reset because its screenshots changed shows `screenshots-changed`.
+- A note with reordered owner sections and no final newline can be republished.
+
 ## 2026-12-22 - Instagram carousel support
 - Why: saved carousels closed as `not-video`, although they often hold tool lists and complete prompts. The owner asked for them directly, so the rule that waited for a one-third carousel share is gone.
 - Carousels and single photos now become evidence in two ways: a login-free fetch with instaloader, or screenshots in the vault's `slides/` folder when a fetch fails. Run the requirements install again for the new dependency.

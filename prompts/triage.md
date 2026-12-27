@@ -81,11 +81,11 @@ Before publishing a screenshot save, tell the user how many screenshots there ar
 
 ### Waiting slide posts
 
-After each run, report every entry in `waiting_slides`. These saves are unfinished and have a screenshot folder. Do not write notes for them.
+After each run, report every entry in `waiting_slides`. These saves are unfinished, and screenshots can help them. Do not write notes for them.
 
 - `source_id`: the save. Use it with `--reopen` if the save later closes.
 - `saved_at` and `days_waiting`: when the user saved it, and its age in whole days.
-- `folder`: where the user can add screenshots. Give the full path.
+- `folder`: where the user can add screenshots. Give the full path. If it is null, the tool could not create or read the folder. Say so, and ask the user to check the vault's `slides/` folder in Finder.
 - `reason`: why it is waiting. Tell the user what to do:
   - `carousel-fetch-unavailable`: Instagram refused the fetch, or the tool could not read its answer. The save is tried again on later runs and never closes for this reason. Offer the screenshot folder, and suggest checking for a newer instaloader release.
   - `carousel-fetch-skipped`: this post was not asked for, because two others were refused earlier in the run. Do not call it refused. It goes ahead of the refused saves in the next run, so the user only needs to run again later.
@@ -93,10 +93,12 @@ After each run, report every entry in `waiting_slides`. These saves are unfinish
   - `carousel-not-readable`: the post is over a slide or size limit, or every slide is a video. This also counts toward the three runs. The user can add up to 20 screenshots of the slides that matter.
   - `slides-not-synced`: an image is not fully on this Mac or changed while being read, or the folder itself cannot be read. Ask the user to open the folder in Finder, download its images or fix its permissions, then run again.
   - `screenshots-over-limit`: there are too many images, or they are too large. Limits are in `docs/setup.md`.
-  - `never-attempted`: it was not tried in this run, often because its screenshots changed and the batch was full. Run again.
+  - `slide-images-unreadable`: OCR ran but could not read any image in the post. Offer the screenshot folder. If the images there are already screenshots, ask the user to replace them.
+  - `screenshots-changed`: its screenshots changed after preparation, and this run did not get to it. Run again.
+  - `never-attempted`: it has not been tried since it was saved or reopened. Run again.
   - Anything else: report the reason as written. It is not a verdict on the post.
 
-Pass on anything in `messages`. If one says the slides folder cannot be read, `waiting_slides` is incomplete, and screenshot saves cannot be published until the user fixes it. Also check `attempts`, where each entry has `source_id` and `temporary_reason`. If an entry has one of the first six reasons above but its `source_id` is not in `waiting_slides`, that save has no folder. Report it too. Never delete or change files in the user's folder.
+Pass on anything in `messages`. If one says the slides folder cannot be read, `waiting_slides` is incomplete, and screenshot saves cannot be published until the user fixes it. Also check `attempts`, where each entry has `source_id` and `temporary_reason`. If an entry waits as `carousel-fetch-skipped` but its `source_id` is not in `waiting_slides`, that save has no folder yet. Report it too. If one waits as `local-slide-write-error`, tell the user the Mac could not save the slides, and to check free disk space. Never delete or change files in the user's folder.
 
 ## Source note contract
 
