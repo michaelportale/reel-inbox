@@ -220,6 +220,8 @@ class PublishingTests(unittest.TestCase):
         self.assertEqual(p.note_counts(self.notes), {'kept_pending': 0, 'later': 0, 'unreviewed': 1})
         path.write_text(original.replace('review: new', 'review: keep'))
         self.assertEqual(p.note_counts(self.notes), {'kept_pending': 1, 'later': 0, 'unreviewed': 0})
+        path.write_text(original.replace('review: new', 'review: later'))
+        self.assertEqual(p.note_counts(self.notes), {'kept_pending': 0, 'later': 1, 'unreviewed': 0})
 
     def test_cli_modes_are_mutually_exclusive(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
