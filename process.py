@@ -1526,7 +1526,7 @@ def item_row(ledger: dict, name: str, link: str | None, batch: list[dict]) -> st
         # One GitHub repository can hold several tools, and its address is cut to the repository.
         if link in rows and item_key(rows[link]['name'], None) != by_name:
             raise InputError(f'{link} is recorded as {rows[link]["name"]}, not {name}. Use the recorded name if it '
-                             'is the same tool, or leave out the link if it is a different tool in the same repository.')
+                             'is the same tool, or leave out the link if it is a different tool at the same address.')
         # A link found after a name-only mention takes that row over, decision and all.
         if link not in rows and by_name in rows and not rows[by_name]['link']:
             links = {item['link'] for item in batch if item['link'] and item_key(item['name'], None) == by_name}
@@ -1589,7 +1589,8 @@ def open_trial(ledger: dict, raw: dict, now: datetime) -> None:
         return  # A rerun, perhaps after midnight or after the trial was closed.
     for key in fields['items']:
         if key not in ledger['items']:
-            raise InputError(f'No ledger item {key}; use the key that --known prints.')
+            raise InputError(f'No ledger item {key}; use the key that --known prints. '
+                             'Adding a link to a tool changes its key to the link.')
         if ledger['items'][key]['job'].casefold() != fields['job'].casefold():
             raise InputError(f'{key} does the job "{ledger["items"][key]["job"]}", not "{fields["job"]}".')
     slug = re.sub(r'[^\w+#]+', '-', fields['question'].casefold()).strip('-')
@@ -1646,6 +1647,11 @@ def open_trials(ledger: dict, now: datetime) -> list[dict]:
             for trial_id, trial in ledger['trials'].items() if trial['state'] == 'open']
 
 
+def known_jobs(ledger: dict) -> list[str]:
+    """Each job once, ignoring case as trials and --known do."""
+    return sorted({row['job'].casefold(): row['job'] for row in ledger['items'].values()}.values(), key=str.casefold)
+
+
 def known_items(text: str, ledger: dict) -> list[dict]:
     """Rows this text mentions by link or whole name, decided ones first when there are too many."""
     rows = ledger['items'].values()
@@ -1670,9 +1676,11 @@ def shared_rows(text: str, ledger: dict) -> list[dict]:
     rows = known_items(text, ledger)
     # Asked for outright, a short name or a job matches even though post text would not be scanned for it.
     whole = ' '.join(text.split()).casefold()
+    link = '' if ' ' in whole else memory_reference(text.strip())  # Finds zed.dev as well as https://zed.dev.
     found = {row['key'] for row in rows}
     rows += [{'key': key, **row} for key, row in ledger['items'].items()
-             if key not in found and whole in (row['name'].casefold(), row['job'].casefold())]
+             if key not in found and (whole in (row['name'].casefold(), row['job'].casefold())
+                                      or (link and row['link'] == link))]
     shared = []
     for row in rows:
         row = {key: value for key, value in row.items() if key != 'history'}
@@ -3078,8 +3086,10 @@ def stage_items(vault: Path, items: list[dict], trials: list[dict], now: datetim
         report['trials_recorded'] = len(trials)
     opened = dict.fromkeys(find_trial(merged['trials'], trial_fields(raw))
                            for raw in trials if raw['action'] == 'open')
-    if opened:
-        report['opened_trials'] = [{'id': trial_id, 'brief': trial_brief(trial_id, merged)} for trial_id in opened]
+    # An old file run again must not hand out the brief of a trial that has since been closed.
+    if still_open := [trial_id for trial_id in opened if merged['trials'][trial_id]['state'] == 'open']:
+        report['opened_trials'] = [{'id': trial_id, 'brief': trial_brief(trial_id, merged)}
+                                   for trial_id in still_open]
     return commit, report
 
 
@@ -3281,8 +3291,9 @@ def main(argv: list[str] | None = None) -> int:
             if asking:
                 if not args.known.strip():
                     raise InputError('--known needs a tool name, link or job.')
-                rows = shared_rows(args.known, read_ledger(vault / 'ledger.json'))
-                print(json.dumps({'mode': 'known', 'items': rows}, indent=2, ensure_ascii=False))
+                ledger = read_ledger(vault / 'ledger.json')
+                print(json.dumps({'mode': 'known', 'items': shared_rows(args.known, ledger),
+                                  'jobs': known_jobs(ledger)}, indent=2, ensure_ascii=False))
                 return 0
             args.inbox, args.notes = vault / 'inbox.md', vault / 'notes'
             read_snapshot(args.inbox)  # Do not create lookalike vaults on sync failure.
@@ -3371,7 +3382,7 @@ def main(argv: list[str] | None = None) -> int:
                     if attempt['source_id'] in unavailable:
                         attempt.pop('assets', None)
             if ledger is not None:
-                batch['open_trials'] = open_trials(ledger, now)
+                batch.update(open_trials=open_trials(ledger, now), jobs=known_jobs(ledger))
             manifest = {**batch, 'mode': 'preview-no-retrieval' if args.preview else 'prepared-evidence', 'run_id': run_id,
                         'capture_format': 'ISO timestamp | original URL | optional context (legacy tabs accepted)',
                         'selected': selected,

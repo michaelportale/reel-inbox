@@ -24,7 +24,7 @@ ReelInbox turns saved Instagram videos and carousels, and TikTok videos, into re
 
 A later choice on a published note goes through `process.py --decide FILE`, which rewrites only its frontmatter and needs no model or network.
 
-`ledger.json` at the vault root holds one row per tool across posts, with the owner's decision. Bundles and `--decide` files add to it, the manifest lists matching rows as `known_items` on each pending entry, and `process.py --known TEXT` reads it without printing the owner's words.
+`ledger.json` at the vault root holds one row per tool across posts, with the owner's decision. Bundles and `--decide` files add to it, the manifest lists matching rows as `known_items` on each pending entry and every recorded job as `jobs`, and `process.py --known TEXT` reads it without printing the owner's words.
 
 The ledger also holds trials: one tool, or two with the same job, tried for a set time. The same files open and close them, after their items and in the same ledger write. The command prints a brief built from reviewed fields, the manifest lists `open_trials`, and the trial itself runs elsewhere.
 

@@ -161,6 +161,19 @@ class TrialTests(unittest.TestCase):
                        {'state': 'dropped', 'winner': None}):
             self.refused(closing(TRIAL_ID, **change), 'closed')
 
+    def test_a_rerun_reports_only_trials_that_are_still_open(self):
+        self.two_tools()
+        both = {'trials': [opening(), opening(question='Again?')]}
+        self.decide(both)
+        self.decide({'trials': [closing(TRIAL_ID)]})
+        self.assertEqual([t['id'] for t in self.decide(both)['opened_trials']], ['2026-01-05-again'])
+        self.decide({'trials': [closing('2026-01-05-again')]})
+        self.assertEqual(self.decide(both), {'decisions_recorded': 0, 'trials_recorded': 2})
+
+    def test_an_old_key_is_refused_with_the_reason(self):
+        self.decide({'items': [tool(source_id=None)]})
+        self.refused(opening(['name:acme-tool']), 'link to a tool changes its key to the link')
+
     def test_a_payload_may_open_a_trial_of_the_tools_it_adds(self):
         items = [tool(), tool('Rival', RIVAL)]
         bad = opening(limit_minutes=1)
@@ -248,6 +261,7 @@ class TrialTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(p.main(['--work-dir', str(work)]), 0)
         manifest = json.loads(out.getvalue())
+        self.assertEqual(manifest['jobs'], ['Code Review'])
         self.assertEqual((manifest['pending_notes'], manifest['open_trials']),
                          ([], [{'id': TRIAL_ID, 'question': 'Which finds more real bugs?', 'days_open': days,
                                 'items': [{'key': REPO, 'name': 'Acme Tool'}, {'key': RIVAL, 'name': 'Rival'}]}]))
@@ -255,6 +269,7 @@ class TrialTests(unittest.TestCase):
             self.assertEqual(p.main(['--preview', '--inbox', str(inbox), '--notes', str(self.notes),
                                      '--work-dir', str(work)]), 0)
         self.assertNotIn('open_trials', json.loads(out.getvalue()))
+        self.assertNotIn('jobs', json.loads(out.getvalue()))
 
 
 if __name__ == '__main__':

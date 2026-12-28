@@ -18,14 +18,14 @@
 ## 2026-12-27 - Small trials
 - Why: some keeps are only settled by trying the tool, and two tools with one job are best compared on the same task.
 - Bundles and `--decide` files take `trials`: open one (one or two tools, 5 to 240 minutes, a success test and a project name) or close it with a result and an optional winner. Both need the owner's words.
-- The command prints a brief for each trial it opens. The tool starts and installs nothing, and closing a trial decides nothing about its tools.
+- The command prints a brief for each open trial the file opens. The tool starts and installs nothing, and closing a trial decides nothing about its tools.
 - The manifest lists `open_trials`. Rows from `known_items` and `--known` carry a `key`.
 - Checked with synthetic tests only. Not tried on the real vault.
 
 ## 2026-12-27 - One ledger of tools
 - Why: many posts are lists of tools, and the same tool turns up again and again. A decided tool should not be brought up twice.
 - `ledger.json` at the vault root holds one row per tool: link, job, finding, source posts, decision and earlier decisions. Bundles and `--decide` files add to it with `items`.
-- Each pending entry in the manifest lists `known_items`. `process.py --known TEXT` prints matching rows without the owner's words.
+- Each pending entry in the manifest lists `known_items`. `process.py --known TEXT` prints matching rows without the owner's words. Both also list every recorded job under `jobs`.
 - Running the same bundle or `--decide` file again now finishes an interrupted write instead of reporting a conflict.
 - Misspelled note, decision, item or top-level payload fields and a missing `source_id` are refused with a clear message.
 - A ledger that iCloud has not downloaded yet is reported, not treated as empty.

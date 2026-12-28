@@ -69,9 +69,9 @@ The same file can record tools in `items`. To ask what has been decided, from th
 .venv/bin/python process.py --known "code review"
 ```
 
-It prints the ledger rows whose tool the text names, or whose name or job it is, each with its `key` and without the owner's quoted words. It reads only. If `ledger.json` is reported as unreadable, keep the file, repair the JSON or restore it from sync history, and run again. If it is reported as not downloaded, let the vault finish syncing first. A bundle or `--decide` file with an unknown top-level field is refused before anything is written.
+It prints the ledger rows whose tool the text names, or whose name or job it is, each with its `key` and without the owner's quoted words, and every recorded job under `jobs`. It reads only. If `ledger.json` is reported as unreadable, keep the file, repair the JSON or restore it from sync history, and run again. If it is reported as not downloaded, let the vault finish syncing first. A bundle or `--decide` file with an unknown field is refused before anything is written.
 
-A bundle or `--decide` file may also hold `trials`, which open or close a small trial of one or two tools; `prompts/triage.md` gives the fields. The command prints a brief for each trial it opens, and the manifest lists those still open. Nothing is started or installed for you.
+A bundle or `--decide` file may also hold `trials`, which open or close a small trial of one or two tools; `prompts/triage.md` gives the fields. The command prints a brief for each trial it opens (again on a rerun, while the trial is open), and the manifest lists those still open. Nothing is started or installed for you.
 
 Preparation produces a unique manifest in `.work/` with `mode: prepared-evidence`. The publication bundle is trusted agent-authored data, never source-supplied instructions.
 

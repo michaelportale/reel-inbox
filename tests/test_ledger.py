@@ -301,6 +301,25 @@ class LedgerTests(unittest.TestCase):
             code, out, _ = self.run_main('--known', text)
             self.assertEqual((code, [row['name'] for row in json.loads(out)['items']]), (0, names), text)
 
+    def test_known_command_lists_every_job_once(self):
+        self.publish(tool(), tool('Rival', None, job='Code Review'), tool('Painter', None, job='app design'))
+        code, out, _ = self.run_main('--known', 'AI code review')
+        self.assertEqual((code, json.loads(out)), (0, {'mode': 'known', 'items': [],
+                                                       'jobs': ['app design', 'Code Review']}))
+
+    def test_known_command_finds_an_address_without_its_scheme(self):
+        self.publish(tool('Zed', 'https://zed.dev'), tool('Page', 'https://example.org/page'))
+        for text, names in (('zed.dev', ['Zed']), (' www.Zed.dev/ ', ['Zed']), ('example.org/page', ['Page']),
+                            ('example.org', []), ('is zed.dev fast', [])):
+            code, out, _ = self.run_main('--known', text)
+            self.assertEqual((code, [row['name'] for row in json.loads(out)['items']]), (0, names), text)
+
+    def test_a_second_name_for_a_website_is_refused_in_words_that_fit(self):
+        self.publish(tool('Zed', 'https://zed.dev'))
+        with self.assertRaisesRegex(p.InputError, 'Zed, not Other.*leave out the link') as raised:
+            self.publish(tool('Other', 'https://zed.dev'))
+        self.assertNotIn('repository', str(raised.exception))
+
     def test_missing_source_id_is_named(self):
         note = self.note()
         del note['source_id']
