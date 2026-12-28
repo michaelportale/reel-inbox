@@ -119,6 +119,23 @@ Use the existing processing and publication commands. Numeric TikTok IDs dedupli
 
 Preparation records media kind when metadata establishes it. Reports separate completed notes from prepared notes, and known-media carousel share from unknown legacy types. Historical human-confirmed media types are retained; contradictory metadata is reported rather than silently replacing them.
 
+## GitHub repositories and web pages
+
+Save them with the same Shortcut. Nothing needs to be turned on.
+
+- **GitHub.** A link to any page inside a repository counts as that repository. The tool reads its description, license, last push date, archived flag and README from `api.github.com`, without a token. It does not read the code. GitHub allows 60 requests an hour this way, and a repository takes two. If they run out, the run stops and the next one waits until GitHub allows more.
+- **Web pages.** Any other `https://` page is read as text. Each address, including after a redirect, must be on the public internet.
+
+Not read: sites that need a login, pages that build their text with JavaScript, PDFs, pages over 2 MiB, YouTube, and `http://` links (save the `https://` one). Images on a page are not read either.
+
+| Reason | Meaning | Closes the save? |
+|---|---|---|
+| `page-unavailable` | The page or repository is gone, private or failing | After three separate runs |
+| `page-not-readable` | The site refused the tool, or there was no usable text; paste it in chat instead | After three separate runs |
+| `page-unreachable` | The site did not answer | After three counted runs; this one counts only if another web page downloaded |
+
+None of these stops the run. A link that closed as unsupported before pages were supported stays closed. To read it now, run `--reopen` with its `url-` ID.
+
 ## Instagram carousels
 
 Instagram carousels and single photos become notes too. Save them with the same Shortcut. Slides can come in two ways:

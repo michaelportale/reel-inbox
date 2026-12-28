@@ -1,14 +1,14 @@
 # Architecture
 
 ## Purpose
-ReelInbox turns saved Instagram videos and carousels, and TikTok videos, into reviewed Markdown notes in a local Obsidian vault. It is a personal, on-demand tool: no service, database, background agent or model API.
+ReelInbox turns saved Instagram videos and carousels, TikTok videos, GitHub repositories and web articles into reviewed Markdown notes in a local Obsidian vault. It is a personal, on-demand tool: no service, database, background agent or model API.
 
 ## Components
 - **Capture (external):** an iOS Shortcut appends `ISO timestamp | URL | optional context` to `inbox.md` in the vault. It is the only writer of the inbox; the processor only reads snapshots.
 - **`process.py`:** the single script. It handles:
   - queue: `read_snapshot`, deduplication, `select_batch` (at most ten sources per run, untried saves first, oldest first, then retries by last attempt).
   - identity and cache: `parse_source_url`, `source_id`, short-link resolution, and `.work/url-cache.json`, which maps original URL hash to platform ID, note path, outcome and retry bookkeeping.
-  - retrieval and preparation: `PublicInstagramAdapter`, `PublicTikTokAdapter` (opt-in), `InstagramSlideAdapter` for image posts, and `MediaAdapter` for routing. Uses yt-dlp, ffmpeg/ffprobe, local mlx-whisper transcription and timestamped frame sampling, all under `bounded_run` budgets. Slides are fetched by instaloader in a separate worker process (`fetch_slides`).
+  - retrieval and preparation: `PublicInstagramAdapter`, `PublicTikTokAdapter` (opt-in), `InstagramSlideAdapter` for image posts, `PageAdapter` for GitHub repositories and web pages, and `MediaAdapter` for routing and request spacing. Uses yt-dlp, ffmpeg/ffprobe, local mlx-whisper transcription and timestamped frame sampling, all under `bounded_run` budgets. Slides are fetched by instaloader in a separate worker process (`fetch_slides`).
   - publication: `publish_bundle`, `safe_write_note`, `render_note`.
   - decisions: `checked_decision`, `apply_decision`, `record_decisions` (`--decide`).
   - ledger: `load_ledger`, `merge_items`, `write_ledger`, `known_items` (`--known`).
@@ -18,7 +18,7 @@ ReelInbox turns saved Instagram videos and carousels, and TikTok videos, into re
 
 ## Data flow
 1. Shortcut appends to `inbox.md`.
-2. `process.py` reads the inbox, reconciles source notes into the cache, selects a batch, resolves identity, then prepares evidence (media, transcript and frames, or slide images) under `.work/`. When a slide fetch fails and screenshots could help, it also creates an empty folder in the vault's `slides/`. It writes a `prepared-evidence` manifest and persists cache state after each source.
+2. `process.py` reads the inbox, reconciles source notes into the cache, selects a batch, resolves identity, then prepares evidence (media, transcript and frames, slide images, or page text) under `.work/`. When a slide fetch fails and screenshots could help, it also creates an empty folder in the vault's `slides/`. It writes a `prepared-evidence` manifest and persists cache state after each source.
 3. An interactive agent applies `prompts/triage.md` to the manifest and briefs the owner in chat, then writes a JSON bundle (notes with any decisions, with expected content hashes).
 4. `process.py --publish BUNDLE` checks preconditions, including that screenshots have not changed since preparation, writes notes, then `ledger.json`, then reconciles the cache from matching notes. It prints the counts, and the agent gives the run summary in chat.
 
@@ -49,6 +49,11 @@ The ledger also holds trials: one tool, or two with the same job, tried for a se
 - Video frames come from scene cuts and coverage points (at most 24), then one ffmpeg pass at about one frame per second (`scan_times`) whose images are kept only for text the others missed (`frames_worth_adding`, at most 24 more). A word counts when two neighboring scan frames have it; after that, a single frame is still kept if it has 20 or more words not yet in the evidence, which is a whole card rather than a misread. The scan works in `text-scan/` inside the run folder, which is removed afterwards, and has its own 60 seconds inside the source deadline; its failure (including a pass with no images, or kept images that cannot be moved) adds a gap and keeps the first frames. Slide posts are not scanned.
 - Slide evidence uses the same `frames` and `ocr.json` as video, with `slide` in place of `seconds`. Fetched posts record the expected slide count; screenshots record null, so they are always `partial`.
 - Slide fetching was confirmed 2026-12-22 with instaloader 4.16.1: one saved photo carousel with the finished code, and three others with an earlier test script.
+- A link to any page inside a GitHub repository has the ID `github-<owner>--<repo>`. Any other HTTPS page on a DNS host name is `url-<hash of the saved link>`, the ID unsupported links always had, so a link closed earlier stays closed. A save already filed under a `url-` ID keeps it. YouTube, `http://` links and IP addresses stay unsupported.
+- Pages are read with one GET per hop (`https_get`), pinned to an address that passed `is_public_address`, with no cookies or token. Every redirect is checked the same way before connecting: HTTPS only, at most five, never into Instagram, TikTok or YouTube. Limits: 2 MiB and 20 seconds for a whole request, `text/html` or `text/plain` only, at least 200 characters of text. An oversized page is refused, never cut, and the bytes are counted as they arrive, because the sizes an answer states cannot be trusted.
+- A repository is read from `api.github.com` (repository, then README) and its redirects must stay there. GitHub allows 60 such requests an hour without a token; running out is a `rate-limit`, which stops the run like any other.
+- A broken web page never stops a run. `page-unavailable` and `page-not-readable` (which includes 401 and 403) close after three runs, `page-unreachable` only after three proven ones. Losing `api.github.com` is `network` or `timeout`.
+- Page evidence is `assets/<id>/<run>/page.json`, held to its path and hash by `verify_page_evidence`. It has media kind `page`, which is left out of the carousel shares. `page_text` drops a script, menu, header or footer only when its own end tag closes it, so broken markup adds noise instead of losing the page.
 - TikTok is enabled with `tiktok_enabled` in local config. Video slides and TikTok photo posts are not supported.
 - Transcription needs Apple Silicon/MLX and a local model directory; nothing is downloaded automatically. Local transcription does not make agent triage local.
 
