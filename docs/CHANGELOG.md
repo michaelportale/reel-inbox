@@ -3,7 +3,7 @@
 ## 2026-12-27 - Dead saves no longer block retries
 - Why: one post that always needed a login stopped every run before the posts behind it, and posts that always failed for an unclear reason held all ten slots forever.
 - One login wall no longer stops the run; a second different post does.
-- Login and unexplained failures now close as `retrieval-failed`, but only after three runs in which another post from the same platform downloaded.
+- Login and unexplained failures now close as `retrieval-failed` after three counted runs. Such a failure counts only if another post from the same platform downloaded in that run; refusals share the count.
 - Every unfinished save takes turns, longest wait first. The manifest lists them under `waiting` with advice.
 - `process.py --drop SOURCE_ID` closes a waiting save when the owner says so.
 - Checked with synthetic tests only. Not tried on the real vault.

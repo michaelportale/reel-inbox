@@ -73,7 +73,7 @@ SLIDE_FAILURES = {'rate-limit', 'network', 'timeout', 'post-unavailable', 'carou
 class Rule(NamedTuple):
     """What one kind of failure does to the run and to the save that returned it."""
     stops: str  # 'never', 'now', or 'second': at the second different post in a run
-    closes: str  # 'never', 'three-runs', or 'three-proven-runs': runs in which another post downloaded
+    closes: str  # 'never', 'three-runs', or 'three-proven-runs': counts a run only if another post downloaded
     takes_turn: bool  # False leaves the save its place in the queue
     slides_help: bool  # whether screenshots can finish the save
     advice: str
@@ -91,11 +91,11 @@ RULES = {
                        stops='now', takes_turn=False),
     'network': rule('The network could not be reached, so the run stopped. Check the connection and run again.',
                     stops='now', takes_turn=False),
-    'login': rule('This post needs a login, which this tool does not use. It closes after three runs in which '
-                  'other posts from the same site downloaded; for an Instagram post you can open, screenshots '
-                  'in its slides folder also work.', stops='second', closes='three-proven-runs'),
-    'ambiguous': rule('The site gave no clear reason for the failure. It is tried again, and closes after three '
-                      'runs in which other posts from the same site downloaded.', closes='three-proven-runs'),
+    'login': rule('This post needs a login, which this tool does not use; for an Instagram post you can open, '
+                  'screenshots in its slides folder work. A run counts toward closing it only if another post from '
+                  'the same site downloaded.', stops='second', closes='three-proven-runs'),
+    'ambiguous': rule('The site gave no clear reason for the failure, so it is tried again. A run counts toward '
+                      'closing it only if another post from the same site downloaded.', closes='three-proven-runs'),
     'timeout': rule('The request or the processing took too long. Run again.'),
     'unsupported-url': rule("This link is not a kind of post the tool can read, so save the post's own link. "
                             'This one closes after three runs.', closes='three-runs'),
@@ -868,8 +868,10 @@ def count_proven_failures(cache: dict, attempts: list[dict], run_id: str) -> Non
         if platform is None or not any(p == platform and sid != entry['source_id'] for p, sid in downloaded):
             continue
         if count_failed_run(entry, run_id):
-            close_unretrieved(entry, run_id, 'Retrieval failed in three runs in which other posts downloaded; '
-                                             'this is not a verdict on the content.')
+            # The count may include refusals, so only this run is known to have had another download.
+            close_unretrieved(entry, run_id, 'Retrieval failed in three separate runs (last failure: '
+                                             f"{entry['temporary_reason']}). In the last run another post from the "
+                                             'same platform downloaded. This is not a verdict on the content.')
         save_entry(cache, entry)
         mark = {'downloaded': True} if attempt.get('downloaded') else {}
         attempt.clear()

@@ -95,7 +95,7 @@ The adapter ignores external downloader configuration and uses no browser cookie
 
 Temporary network, rate-limit and sync failures stay queued. The run stops at once on a network or rate-limit error, and at the second post that needs a login.
 
-A post that needs a login, or fails with no clear reason, could be a problem on this Mac or on the site's side. It only counts against the post in a run where another post from the same platform downloaded its video or slides. Reused files and screenshots do not count. After three such runs the save closes as `blocked: retrieval-failed`.
+A post that needs a login, or fails with no clear reason, could be a problem on this Mac or on the site's side. It only counts against the post in a run where another post from the same platform downloaded its video or slides. Reused files and screenshots do not count. The save closes as `blocked: retrieval-failed` when three runs have counted against it, which can include earlier refusals.
 
 Every unfinished save that has been tried is listed under `waiting` in the run output, with what to do about it. They take turns, longest wait first. To give up on one:
 
@@ -181,8 +181,8 @@ Not supported:
 | `carousel-fetch-unavailable` | Instagram refused the fetch or gave an answer the tool could not read | Never |
 | `carousel-fetch-skipped` | Two other posts were refused earlier in the run, so this one was not asked for | Never |
 | `post-unavailable` | The post is gone or needs a login | After three separate runs |
-| `login` | The video path needs a login | After three runs in which another Instagram post downloaded |
-| `ambiguous` | The video path gave no clear reason | After three runs in which another Instagram post downloaded |
+| `login` | The video path needs a login | After three counted runs; this one counts only if another Instagram post downloaded |
+| `ambiguous` | The video path gave no clear reason | After three counted runs; this one counts only if another Instagram post downloaded |
 | `carousel-not-readable` | Over a slide or size limit, or every slide is a video | After three separate runs |
 | `slides-not-synced` | A screenshot is not fully on the Mac or changed while being read, or the post's folder cannot be read | Never |
 | `screenshots-over-limit` | Too many screenshots, or too large | Never |

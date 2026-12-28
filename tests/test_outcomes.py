@@ -113,14 +113,27 @@ class ProofTests(Queue):
         entry = self.entry('instagram-A')
         self.assertEqual((entry['outcome'], entry['blocked_reason'], entry['preparation_run_id'], entry['processed']),
                          ('blocked', 'retrieval-failed', 'run-8', False))
-        self.assertIn('three runs in which other posts downloaded', entry['evidence'])
-        self.assertIn('not a verdict on the content', entry['evidence'])
+        self.assertEqual(entry['evidence'],
+                         'Retrieval failed in three separate runs (last failure: ambiguous). In the last run another '
+                         'post from the same platform downloaded. This is not a verdict on the content.')
         self.assertNotIn('last_attempt_at', entry)
         attempt, = (row for row in manifest['attempts'] if row['source_id'] == 'instagram-A')
         self.assertEqual(attempt, entry)
         self.assertEqual(p.entries_by_source(self.saved[-1])['instagram-A'], entry)
         self.assertIn('instagram-A', [row['source_id'] for row in p.pending_notes(self.cache)])
         self.assertEqual(p.select_batch([dead], self.cache, self.now), [])
+
+    def test_refusals_then_a_proven_login_close_with_a_true_sentence(self):
+        save = capture('A')
+        for kind in ('post-unavailable', 'post-unavailable'):
+            self.answers = {'instagram-A': {'kind': kind}}
+            self.run_once(save)
+        self.answers = {'instagram-A': {'kind': 'login'}, 'instagram-G': DOWNLOADED}
+        self.run_once(save, capture('G', 2))
+        entry = self.entry('instagram-A')
+        self.assertEqual((entry['outcome'], entry['evidence']), (
+            'blocked', 'Retrieval failed in three separate runs (last failure: login). In the last run another '
+                       'post from the same platform downloaded. This is not a verdict on the content.'))
 
     def test_proof_after_an_early_stop_still_counts(self):
         self.answers = {'instagram-A': {'kind': 'ambiguous'}, 'instagram-G': DOWNLOADED,
