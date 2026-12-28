@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -508,6 +509,12 @@ class CloserScanTests(unittest.TestCase):
             with self.subTest(failure=failure.__name__):
                 self.helper_failure = failure
                 self.assert_normal_only(*self.prepare())
+
+    def test_helper_that_exits_with_an_error_during_the_scan_is_a_gap(self):
+        # The real runner on a real process, which is what turns the exit status into an error.
+        run = p.bounded_run
+        self.helper_failure = lambda cmd: run([sys.executable, '-c', 'raise SystemExit(3)'], **self.calls[-1][1])
+        self.assert_normal_only(*self.prepare())
 
     def test_scan_time_covers_extraction_and_reading_together(self):
         clock = [1000.0]

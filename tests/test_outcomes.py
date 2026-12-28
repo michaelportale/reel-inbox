@@ -63,7 +63,8 @@ class LoginTests(Queue):
         self.answers = {'instagram-A': {'kind': 'login'}, 'instagram-B': {'kind': 'login'}}
         manifest = self.run_once(*rows)
         self.assertEqual(manifest['unattempted'], ['instagram-C'])
-        self.assertEqual(manifest['messages'], ['This post needs a login, which this tool does not use.'])
+        self.assertEqual(manifest['messages'], [
+            'The run stopped because two posts needed a login, which this tool does not use.'])
         self.assertFalse(self.entry_exists('instagram-C'))
 
     def entry_exists(self, sid):
@@ -261,6 +262,8 @@ class RuleTests(Queue):
         self.seed(capture('Done', 1), outcome='ready')
         self.seed(capture('Untried', 1), attempted=False)
         rows = p.waiting_saves(self.cache, NOW)
+        self.assertEqual([row['saved_at'] for row in rows],
+                         [capture('Old', 2)['saved_at'], capture('New', 20)['saved_at']])
         self.assertEqual([(row['source_id'], row['reason'], row['days_waiting']) for row in rows],
                          [('instagram-Old', 'timeout', 24), ('instagram-New', 'an-old-reason', 6)])
         self.assertEqual(rows[0]['advice'], p.RULES['timeout'].advice)
@@ -337,6 +340,83 @@ class DropTests(unittest.TestCase):
         self.assertIsNone(p.entries_by_source(state)['instagram-A']['outcome'])
         self.assertEqual([c['source_id'] for c in p.select_batch(
             p.read_snapshot(self.vault / 'inbox.md'), state, NOW)], ['instagram-A'])
+
+    def with_model(self):
+        model = self.work / 'model'
+        model.mkdir()
+        (model / 'config.json').touch()
+        (model / 'weights.npz').touch()
+        self.configure(model)
+
+    def run_once(self, answers, *arguments):
+        """Run the real command with these answers in place of retrieval."""
+        with patch('process.MediaAdapter') as adapter:
+            adapter.return_value.resolve.side_effect = lambda c: {'source_id': c['source_id']}
+            adapter.return_value.prepare.side_effect = lambda c: copy.copy(answers[c['source_id']])
+            code, out, err = self.main(*arguments)
+        self.assertEqual((code, err), (0, ''))
+        return json.loads(out)
+
+    def test_waiting_rows_say_when_the_save_was_made(self):
+        self.with_model()
+        manifest = self.run_once({'instagram-A': {'kind': 'timeout'}})
+        row, = manifest['waiting']
+        self.assertEqual({key: value for key, value in row.items() if key != 'days_waiting'}, {
+            'source_id': 'instagram-A', 'saved_at': '2026-12-10T09:00:00-05:00', 'reason': 'timeout',
+            'advice': p.RULES['timeout'].advice})
+        self.assertEqual(json.loads(Path(manifest['manifest_path']).read_text())['waiting'], manifest['waiting'])
+
+    def published(self):
+        """Publish instagram-Done as a ready note the owner adopted; returns its path and bytes."""
+        self.with_model()
+        state = p.read_cache(self.cache)
+        p.save_entry(state, {**self.entry('instagram-Done'), 'outcome': 'ready', 'blocked_reason': None})
+        p.write_cache(self.cache, state)
+        bundle = self.work / 'bundle.json'
+        bundle.write_text(json.dumps({'notes': [{
+            'source_id': 'instagram-Done', 'preparation_run_id': 'old', 'expected_sha256': None, 'title': 'Synthetic',
+            'claim': 'Claim', 'verdict': 'Verdict', 'artifacts': 'None', 'next_action': 'Try it.',
+            'decision': {'choice': 'adopt', 'said': 'I use it'}}]}))
+        self.run_once({}, '--publish', str(bundle))
+        note = self.vault / 'notes' / 'instagram-Done.md'
+        return note, note.read_bytes()
+
+    def assert_note_stands(self, manifest, note, before):
+        self.assertEqual(note.read_bytes(), before)
+        for rows in ('pending_notes', 'waiting', 'waiting_slides'):
+            self.assertNotIn('instagram-Done', [row['source_id'] for row in manifest[rows]], rows)
+        entry = self.entry('instagram-Done')
+        self.assertEqual((entry['outcome'], entry['blocked_reason'], entry['processed'], entry['refresh_requested']),
+                         ('ready', None, True, False))
+
+    def test_dropping_a_reopened_save_keeps_its_note(self):
+        note, before = self.published()
+        answers = {f'instagram-{code}': {'kind': 'timeout'} for code in ('A', 'Done')}
+        manifest = self.run_once(answers, '--reopen', 'instagram-Done')
+        self.assertIn('instagram-Done', [row['source_id'] for row in manifest['waiting']])
+        self.assertEqual(self.run_once({}, '--drop', 'instagram-Done', '--drop', 'instagram-A'),
+                         {'mode': 'dropped', 'closed': ['instagram-A'], 'kept_notes': ['instagram-Done']})
+        manifest = self.run_once({})
+        self.assertEqual([row['source_id'] for row in manifest['pending_notes']], ['instagram-A'])
+        self.assert_note_stands(manifest, note, before)
+
+    def test_a_reopened_save_that_keeps_failing_keeps_its_note(self):
+        for kind in ('login', 'post-unavailable'):
+            with self.subTest(kind):
+                self.setUp()
+                note, before = self.published()
+                inbox = self.vault / 'inbox.md'
+                for number in range(3):
+                    fresh = f'{kind}{number}'
+                    inbox.write_text(inbox.read_text() + f'2026-12-12T09:00:00-05:00\t'
+                                     f'https://www.instagram.com/reel/{fresh}/\n')
+                    manifest = self.run_once(
+                        {'instagram-A': {'kind': 'timeout'}, 'instagram-Done': {'kind': kind},
+                         f'instagram-{fresh}': p.Downloaded(kind='ready', assets={'caption': 'Synthetic'})},
+                        *(['--reopen', 'instagram-Done'] if number == 0 else []))
+                    waiting = [row['source_id'] for row in manifest['waiting']]
+                    self.assertEqual('instagram-Done' in waiting, number < 2)
+                self.assert_note_stands(manifest, note, before)
 
     def test_drop_refuses_and_changes_nothing(self):
         before = self.cache.read_bytes()

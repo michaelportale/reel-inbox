@@ -97,13 +97,13 @@ Temporary network, rate-limit and sync failures stay queued. The run stops at on
 
 A post that needs a login, or fails with no clear reason, could be a problem on this Mac or on the site's side. It only counts against the post in a run where another post from the same platform downloaded its video or slides. Reused files and screenshots do not count. The save closes as `blocked: retrieval-failed` when three runs have counted against it, which can include earlier refusals.
 
-Every unfinished save that has been tried is listed under `waiting` in the run output, with what to do about it. They take turns, longest wait first. To give up on one:
+Every unfinished save that has been tried is listed under `waiting` in the run output, with its saved date and what to do about it. They take turns, longest wait first. To give up on one:
 
 ```sh
 .venv/bin/python process.py --drop instagram-POST_ID
 ```
 
-It closes as `blocked: retrieval-failed` with the evidence `Closed by the owner.`, and the next run offers it for a note. `--reopen` brings it back.
+It closes as `blocked: retrieval-failed` with the evidence `Closed by the owner.`, and the next run offers it for a note. `--reopen` brings it back. If you reopened a save that already has a note, dropping it only cancels the refresh, and the note stays as it was. The same happens when it fails in three counted runs.
 
 Note writes require expected content hashes and matching preparation run markers. Human decisions and protected sections survive refreshes; conflicts leave affected files intact. Publication is not a multi-file transaction.
 
@@ -138,7 +138,7 @@ yt-dlp still handles videos. `/p/` links try the slide fetch first, then yt-dlp 
 
 ### Add screenshots from an iPhone
 
-When a fetch fails and screenshots could help, the tool creates an empty folder named `slides/<saved date> <post ID>/` in the vault. The run output lists it under `waiting_slides`. If the folder could not be created, the save is still listed, with `folder` set to null. If the slide fetch itself fails because of a rate limit, lost network or a local setup error, no folder is created. If Instagram refuses the slide fetch and yt-dlp then fails that way, the folder is still created.
+When a fetch fails and screenshots could help, the tool creates an empty folder named `slides/<saved date> <post ID>/` in the vault. The run output lists it under `waiting_slides`. If the folder could not be created, the save is still listed, with `folder` set to null. If the slide fetch itself fails because of a rate limit, lost network or a local setup error, no folder is created. If Instagram refuses the slide fetch and yt-dlp then fails that way, the folder is still created. A video link that waits on `login` gets no folder either: if you can open the post, create `slides/<saved date> <post ID>/` yourself.
 
 1. Take a screenshot of each slide, in order.
 2. In Photos, select the screenshots, tap Share, then Save to Files.

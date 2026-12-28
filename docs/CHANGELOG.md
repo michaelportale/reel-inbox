@@ -5,14 +5,17 @@
 - Videos get a second pass at about one frame per second. Up to 24 more frames are kept where they show text the first frames missed, so evidence holds at most 48. Older preparations still verify.
 - The scan has 60 seconds. If it does not finish, the first frames are kept and the gap says so.
 - A repo or link read from only one video frame, and not in the caption or transcript, is marked `seen_once`.
-- Unit tests are synthetic. The ffmpeg command was also checked on generated test clips. Not tried on saved videos.
+- A frame is kept for text seen in two neighboring samples, or for 20 or more new words in a single sample.
+- If the text helper exits with an error during this pass, the first frames are kept too.
+- Tried on nine saved videos: on-screen words found that were in neither speech nor caption rose from 65% to 93%, at 5 to 17 more seconds per video. The 20-word rule was tuned on those same videos, so expect less on others. Unit tests are synthetic.
 
 ## 2026-12-27 - Dead saves no longer block retries
 - Why: one post that always needed a login stopped every run before the posts behind it, and posts that always failed for an unclear reason held all ten slots forever.
 - One login wall no longer stops the run; a second different post does.
 - Login and unexplained failures now close as `retrieval-failed` after three counted runs. Such a failure counts only if another post from the same platform downloaded in that run; refusals share the count.
-- Every unfinished save takes turns, longest wait first. The manifest lists them under `waiting` with advice.
+- Every unfinished save takes turns, longest wait first. The manifest lists them under `waiting` with the saved date and advice.
 - `process.py --drop SOURCE_ID` closes a waiting save when the owner says so.
+- A reopened save that already has a note keeps it when it is dropped or fails three times. Only the refresh ends.
 - Checked with synthetic tests only. Not tried on the real vault.
 
 ## 2026-12-27 - Small trials

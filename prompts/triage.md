@@ -10,7 +10,7 @@ A manifest with `mode: preview-no-retrieval` is **not extraction evidence**. Nev
 
 Report entries in `unavailable_evidence` with their recovery instructions and continue with healthy `pending_notes`. An explicit reopen requests fresh evidence for that source.
 
-For each publication, create a new JSON bundle in `.work/` with `notes`. Each note item has `source_id`, `preparation_run_id`, `expected_sha256` (SHA256 of the exact current note text, or null for a new note), `title`, `claim`, `verdict`, `artifacts`, and `next_action`. Body fields are Markdown strings, with evidence cited by timestamp or slide number, and verification links. The note's outcome comes from its cached preparation, never from the bundle. Human fields, unknown frontmatter and existing Next action/Human notes sections are preserved by the publisher.
+**Finished saves.** Every save from before 2026-12-08 is finished. Check `saved_at` and leave these out of everything you do or report: the brief, `pending_notes`, `unavailable_evidence`, `waiting` and `waiting_slides`. Never raise, reopen or drop one, or fill in a decision for it. Their notes may still serve as context in `related_prior_notes`. The printed counts still include old saves and notes: say so, and do not list them.
 
 For each publication, create a new JSON bundle in `.work/` with `notes`. Each note item has `source_id`, `preparation_run_id`, `expected_sha256` (SHA256 of the exact current note text, or null for a new note), `title`, `claim`, `verdict`, `artifacts`, and `next_action`, and may have a `decision`; see Review conversation. An unknown field is refused. Body fields are Markdown strings, with evidence cited by timestamp or slide number, and verification links. The note's outcome comes from its cached preparation, never from the bundle. Human fields, unknown frontmatter and existing Next action/Human notes sections are preserved by the publisher.
 
@@ -20,7 +20,7 @@ Read existing notes before composing the bundle; do not silently refresh hashes 
 
 - Read only the explicitly authorized ReelInbox inbox snapshot, source notes, profile, ledger rows from the manifest or `--known`, and local manifest/evidence. Offloaded or unreadable input is a sync blocker, not an empty inbox.
 - Before first real processing, confirm and record the active agent provider. In Codex, transcripts, OCR text, selected verification frames or slides, the limited profile, matched prior-note summaries (including nonempty Human notes excerpts) and matched ledger rows (including the owner's quoted words) placed in model context are sent to OpenAI. Transcription, OCR and matching run locally. Do not claim retention, training or account-specific settings without checking them.
-- No cookie values, exports, tokens, everyday browser-profile access, or broad vault reads. Dedicated Instagram access requires explicit enablement and the user's manual login.
+- No cookie values, exports, tokens, everyday browser-profile access, or broad vault reads.
 - Regenerate only a names inventory from immediate directories in your agent's skills directory (for example the skills folders of the agents you use). Installed-plugin identifiers may come from a supported listing or explicitly approved metadata. Do not recursively scan plugin caches, inspect credentials/MCP configurations, or read unrelated repositories. Report unavailable inventory sources.
 - Names alone do not prove a capability is connected, enabled or equivalent. Verify published documentation before concluding an existing tool already covers a claim.
 
@@ -28,13 +28,13 @@ Read existing notes before composing the bundle; do not silently refresh hashes 
 
 - Use resolved identity and existing note path. Preserve all original URL aliases in `source_urls` so cache loss does not create duplicates. Use `url-<SHA256(original URL)>` while identity is unknown. Report identity/path conflicts; do not invent a replacement note path.
 - `ready` or `partial` preparation means evidence is available, not that triage has finished. Reuse prepared assets on a later run if writing was interrupted.
-- Temporary offline, timeout, rate-limit, login, pending sync and unexplained extraction failures stay queued. No blocked note and no processed marker. A timeout does not prove source failure.
+- Offline, timeout, rate-limit and pending sync failures stay queued, with no blocked note and no processed marker. Login and unexplained failures wait too, but can close as `retrieval-failed`; see below.
 - The run stops at once on network loss or a rate limit, and at the second post that needs a login, leaving unattempted sources queued. One login wall or a refused carousel fetch does not stop it: that save waits and the batch continues. Respect any known retry-after timestamp on the next requested run.
-- `waiting` in the manifest lists every unfinished save that has been tried, longest wait first, with `source_id`, `reason`, `days_waiting` and `advice`. Report each one with its `advice`.
+- `waiting` in the manifest lists every unfinished save that has been tried, longest wait first, with `source_id`, `saved_at`, `days_waiting`, `reason` and `advice`. Report each one that is not a finished save, with its `advice`.
 - Instagram carousels and single photos arrive as slide posts; see Slide posts below. Existing `blocked` / `not-video` notes stay closed. Reopen one only when the user asks for it.
 - Confirmed removed/private/unresolvable outcomes require positive evidence. A generic extractor message is insufficient.
 - `retrieval-failed` is allowed only when the script records it: three failures or refusals on separate runs, or the owner dropping the save. A login or unexplained failure counts only in a run where another post from the same platform downloaded. Explain: “Retrieval repeatedly failed; this is not a verdict on the content.” If the evidence says `Closed by the owner.`, say that instead. Do not retry within a run. Explicit reopening resets the allowance and preserves human decisions.
-- Only when the owner says to give up on a waiting save, run `.venv/bin/python process.py --drop SOURCE_ID` (repeatable). The next run offers it in `pending_notes`. Never drop a save on your own judgment.
+- Only when the owner says to give up on a waiting save, run `.venv/bin/python process.py --drop SOURCE_ID` (repeatable). The next run offers it in `pending_notes`. A reopened save that already has a note keeps that note instead, here and after three failures. Never drop a save on your own judgment.
 
 ## Extract and judge
 
@@ -136,7 +136,7 @@ Before publishing a screenshot save, tell the user how many screenshots there ar
 
 ### Waiting slide posts
 
-After each run, report every entry in `waiting_slides`. These saves are unfinished, and screenshots can help them. Do not write notes for them.
+After each run, report the entries in `waiting_slides` that are not finished saves. These saves are unfinished, and screenshots can help them. Do not write notes for them.
 
 - `source_id`: the save. Use it with `--reopen` if the save later closes.
 - `saved_at` and `days_waiting`: when the user saved it, and its age in whole days.
@@ -166,7 +166,6 @@ The owner decides in chat. Never ask them to fill in a field or open a note to m
 - One or two sentences per save in the brief. Give the reason, not the evidence.
 - Quote the owner in `said`. One sentence may cover several saves.
 - Never infer a choice from silence or from your own verdict. A save the owner did not mention stays undecided, which is normal.
-- Saves from before 2026-12-08 are finished. Never resurface or reopen them, or fill in decisions for them.
 - Publish new notes straight after the conversation, then report what was recorded. Changing an existing note's text still needs a proposed-change summary first.
 
 For a new or republished note, add `"decision": {"choice": "trial", "said": "..."}` to its bundle item. Add `used_on` (`YYYY-MM-DD`, not in the future) only when the owner says when they used it; it sets `acted_on`.
@@ -227,7 +226,7 @@ Copy `preparation_run_id` exactly from the prepared entry into the note along wi
 
 After publishing, give the summary in chat. Take the counts from the `summary` the command prints. Do not write it to a file in the vault.
 
-- Count kept-pending only when review=keep, acted_on is empty, reference_only=false and status is not blocked. `kept_pending` already applies this. Report it with the `later` and `unreviewed` counts, without listing old saves unless asked.
+- Count kept-pending only when review=keep, acted_on is empty, reference_only=false and status is not blocked. `kept_pending` already applies this. Report it with the `later` and `unreviewed` counts.
 - Report waiting/deferred with reasons, source-level blocked, and not-video separately. Show this-run outcomes and cumulative carousel/mixed count among sources with explicit known media kind (`carousel_share_known_media`); report unknown legacy types separately. The older `carousel_share` field is a compatibility metric based on terminal unsupported outcomes, not the authoritative media-kind share. Avoid counting URL aliases twice. Prepared evidence awaiting a note is not a completed useful note.
 
 Processing stays on demand. Do not create a service, background agent, processing schedule, remote repository or automatic cleanup policy.

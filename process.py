@@ -32,7 +32,7 @@ import threading
 import signal
 
 HEADER = 'Capture log — do not edit by hand; use source notes for decisions.'
-LOGIN_MESSAGE = 'This post needs a login, which this tool does not use.'
+LOGIN_MESSAGE = 'The run stopped because two posts needed a login, which this tool does not use.'
 SLIDES_REFUSED_MESSAGE = ('Instagram refused the slide fetch. Add screenshots to the listed folder, '
                           'or check for a newer instaloader.')
 SLIDES_UNREADABLE_MESSAGE = 'The slides folder in the vault cannot be read. Check it in Finder.'
@@ -90,13 +90,11 @@ class Rule(NamedTuple):
     stops: str  # 'never', 'now', or 'second': at the second different post in a run
     closes: str  # 'never', 'three-runs', or 'three-proven-runs': counts a run only if another post downloaded
     takes_turn: bool  # False leaves the save its place in the queue
-    slides_help: bool  # whether screenshots can finish the save
     advice: str
 
 
-def rule(advice: str, *, stops: str = 'never', closes: str = 'never', takes_turn: bool = True,
-         slides_help: bool = False) -> Rule:
-    return Rule(stops, closes, takes_turn, slides_help, advice)
+def rule(advice: str, *, stops: str = 'never', closes: str = 'never', takes_turn: bool = True) -> Rule:
+    return Rule(stops, closes, takes_turn, advice)
 
 
 # A kind without a rule, such as one an older cache kept, never stops the run or closes a save.
@@ -106,9 +104,9 @@ RULES = {
                        stops='now', takes_turn=False),
     'network': rule('The network could not be reached, so the run stopped. Check the connection and run again.',
                     stops='now', takes_turn=False),
-    'login': rule('This post needs a login, which this tool does not use; for an Instagram post you can open, '
-                  'screenshots in its slides folder work. A run counts toward closing it only if another post from '
-                  'the same site downloaded.', stops='second', closes='three-proven-runs'),
+    'login': rule('This post needs a login, which this tool does not use. For an Instagram post you can open, make '
+                  'its slides folder as docs/setup.md describes and add screenshots. A run counts toward closing it '
+                  'only if another post from the same site downloaded.', stops='second', closes='three-proven-runs'),
     'ambiguous': rule('The site gave no clear reason for the failure, so it is tried again. A run counts toward '
                       'closing it only if another post from the same site downloaded.', closes='three-proven-runs'),
     'timeout': rule('The request or the processing took too long. Run again.'),
@@ -122,22 +120,21 @@ RULES = {
                            'three runs.', closes='three-runs'),
     'post-unavailable': rule('The post is gone or needs a login, and the save closes after three runs. '
                              'Screenshots help only if you can still open the post.',
-                             closes='three-runs', slides_help=True),
+                             closes='three-runs'),
     'carousel-not-readable': rule('The post is over a slide or size limit, or every slide is a video, and the '
                                   'save closes after three runs. Add up to 20 screenshots of the slides that '
-                                  'matter.', closes='three-runs', slides_help=True),
+                                  'matter.', closes='three-runs'),
     'carousel-fetch-unavailable': rule('Instagram refused the slide fetch or gave an answer the tool could not '
-                                       'read. Add screenshots to the folder, or check for a newer instaloader.',
-                                       slides_help=True),
+                                       'read. Add screenshots to the folder, or check for a newer instaloader.'),
     'carousel-fetch-skipped': rule('This post was not asked for, because two others were refused earlier in the '
-                                   'run. Run again later.', takes_turn=False, slides_help=True),
+                                   'run. Run again later.', takes_turn=False),
     'slides-not-synced': rule('A screenshot is not fully on this Mac or changed while being read, or the folder '
                               'cannot be read. Download its files or fix its permissions in Finder, then run '
-                              'again.', slides_help=True),
+                              'again.'),
     'screenshots-over-limit': rule('There are too many screenshots, or they are too large. Trim them to the '
-                                   'limits in docs/setup.md and run again.', slides_help=True),
+                                   'limits in docs/setup.md and run again.'),
     'slide-images-unreadable': rule('Text recognition could not read any image in the post. Add screenshots to '
-                                    'its folder, or replace the ones there.', slides_help=True),
+                                    'its folder, or replace the ones there.'),
     'screenshots-changed': rule('The screenshots changed after preparation and the save has not been prepared '
                                 'again yet. Run again.'),
     'never-attempted': rule('This has not been tried since it was saved or reopened. Run again.'),
@@ -831,6 +828,10 @@ def count_failed_run(entry: dict, run_id: str) -> bool:
 
 
 def close_unretrieved(entry: dict, run_id: str, evidence: str) -> None:
+    """Give up on a save. One that already has a note was reopened, so only the refresh ends."""
+    if entry.get('note_path'):
+        entry['refresh_requested'] = False  # reconcile_notes then takes the outcome back from the note.
+        return
     entry.update(outcome='blocked', blocked_reason='retrieval-failed', temporary_reason=None,
                  refresh_requested=False, evidence=evidence, preparation_run_id=run_id)
     entry.pop('last_attempt_at', None)
@@ -893,8 +894,8 @@ def count_proven_failures(cache: dict, attempts: list[dict], run_id: str) -> Non
         attempt.update(copy.deepcopy(entry), **mark)
 
 
-def drop_sources(cache: dict, source_ids: set[str], run_id: str) -> None:
-    """Close waiting saves because the owner said to."""
+def drop_sources(cache: dict, source_ids: set[str], run_id: str) -> dict:
+    """Give up on waiting saves because the owner said to; reports which closed and which kept their note."""
     known = entries_by_source(cache)
     if missing := sorted(source_ids - known.keys()):
         raise InputError('Cannot drop unknown sources: ' + ', '.join(missing))
@@ -905,6 +906,8 @@ def drop_sources(cache: dict, source_ids: set[str], run_id: str) -> None:
         close_unretrieved(entry, run_id, 'Closed by the owner.')
         entry.update(processed=False, retry_after=None)
         save_entry(cache, entry)
+    kept = sorted(sid for sid in source_ids if known[sid].get('note_path'))
+    return {'closed': sorted(source_ids - set(kept)), **({'kept_notes': kept} if kept else {})}
 
 
 def reopen_sources(cache: dict, source_ids: set[str], *, reason: str | None = None) -> None:
@@ -2652,8 +2655,8 @@ def waiting_saves(cache: dict, now: datetime) -> list[dict]:
     rows = []
     for entry in sorted(tried, key=lambda e: timestamp(e['saved_at'])):
         reason = entry.get('temporary_reason') or 'never-attempted'
-        rows.append({'source_id': entry['source_id'], 'reason': reason, 'advice': rule_for(reason).advice,
-                     'days_waiting': days_waiting(entry, now)})
+        rows.append({'source_id': entry['source_id'], 'saved_at': entry['saved_at'],
+                     'days_waiting': days_waiting(entry, now), 'reason': reason, 'advice': rule_for(reason).advice})
     return rows
 
 
@@ -3311,9 +3314,9 @@ def main(argv: list[str] | None = None) -> int:
             now = datetime.now(timezone.utc)
             run_id = now.strftime('%Y%m%dT%H%M%SZ-') + uuid4().hex[:12]
             if args.drop:
-                drop_sources(state, set(args.drop), run_id)
+                dropped = drop_sources(state, set(args.drop), run_id)
                 write_cache(args.work_dir / 'url-cache.json', state)
-                print(json.dumps({'mode': 'dropped', 'closed': sorted(set(args.drop))}, indent=2))
+                print(json.dumps({'mode': 'dropped', **dropped}, indent=2))
                 return 0
             if args.decide:
                 recorded = record_decisions(json.loads(args.decide.read_text()), vault, now)
@@ -3350,6 +3353,8 @@ def main(argv: list[str] | None = None) -> int:
                                        tiktok_enabled=config.get('tiktok_enabled') is True)
                 batch = run_batch(selected, adapter.prepare, state, run_id, resolve=adapter.resolve,
                                   persist=lambda s: write_cache(args.work_dir / 'url-cache.json', s), now=now)
+                # A reopened save the run gave up on has its note's outcome again, so it is not listed as waiting.
+                state = reconcile_notes(args.notes, state)
                 batch['waiting'] = waiting_saves(state, now)
                 batch['waiting_slides'] = waiting_slides(state, vault / 'slides', now)
                 if any(row['reason'] == 'carousel-fetch-unavailable' for row in batch['waiting_slides']):
@@ -3374,10 +3379,11 @@ def main(argv: list[str] | None = None) -> int:
                         entry['related_prior_notes'] = related_prior_notes(entry, prior_index, args.work_dir)
                         entry['known_items'] = known_items(source_text(entry, args.work_dir), ledger)
                 summary['cached_pending_notes'] = len(pending)
+                batch['unavailable_evidence'] = [{'source_id': entry['source_id'], 'saved_at': entry['saved_at'],
+                                                  'message': unavailable[entry['source_id']]}
+                                                 for entry in pending if entry['source_id'] in unavailable]
                 pending = [entry for entry in pending if entry['source_id'] not in unavailable]
                 summary.update(pending_notes=len(pending), unavailable_pending_notes=len(unavailable))
-                batch['unavailable_evidence'] = [{'source_id': sid, 'message': message}
-                                                 for sid, message in unavailable.items()]
                 for attempt in batch['attempts']:
                     if attempt['source_id'] in unavailable:
                         attempt.pop('assets', None)

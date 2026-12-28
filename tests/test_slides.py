@@ -1314,9 +1314,6 @@ class SlideRoutingTests(unittest.TestCase):
             stream.truncate(p.SLIDE_BYTES + 1)
         waiting = {'refused': 'carousel-fetch-unavailable', 'empty': 'slides-not-synced',
                    'huge': 'screenshots-over-limit'}
-        self.assertEqual({'post-unavailable', 'carousel-not-readable', 'carousel-fetch-skipped',
-                          'slide-images-unreadable', *waiting.values()},
-                         {kind for kind, rule in p.RULES.items() if rule.slides_help})
         for code, kind in waiting.items():
             with self.subTest(kind):
                 captures, cache = [self.capture(f'p/{code}/')], p.new_cache()
@@ -1680,6 +1677,7 @@ class SlideCommandTests(unittest.TestCase):
         self.assertEqual(manifest['pending_notes'], [])
         row, = manifest['unavailable_evidence']
         self.assertEqual(row['source_id'], 'instagram-Ab_1')
+        self.assertEqual(row['saved_at'], '2026-12-01T09:00:00-05:00')
         self.assertIn('no longer in inbox.md', row['message'])
         code, _, error = self.publish(first)
         self.assertEqual((code, error.strip()), (2, row['message']))
