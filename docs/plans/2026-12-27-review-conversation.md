@@ -358,6 +358,8 @@ def test_link_already_closed_as_unsupported_stays_closed(self):
 
 ### Task 8: YouTube
 
+**Outcome, 2026-12-27: left out.** Step 1 failed: YouTube asked for a sign-in. See `docs/CHANGELOG.md`.
+
 **Files:**
 - Modify: `requirements.txt` (`yt-dlp[default]==2026.8.19`), `process.py`, `.gitignore` (add `youtube-*.md*`), `tests/test_gitignore.py`, `docs/setup.md`
 - Test: `tests/test_links.py`

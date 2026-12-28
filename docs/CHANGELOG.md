@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-27 - YouTube left out
+- YouTube links stay unsupported. The plan was to add them only if a public Short could be read without a login.
+- Checked with `yt-dlp[default]` 2026.8.19, which adds `yt-dlp-ejs` 0.8.0, and Deno 2.7.4. YouTube refused the first request for a public Short's details with "Sign in to confirm you're not a bot".
+- Only that one video was tried, on one network. Getting past the check would take account cookies or a workaround, and this tool uses neither.
+- No code changed, and `requirements.txt` still asks for plain `yt-dlp`. To check again later, repeat Step 1 of Task 8 in `docs/plans/2026-12-27-review-conversation.md`.
+
 ## 2026-12-27 - A reopened share link keeps its note
 - Why: a save published before its post was known has a `url-` ID. If a reopened link then gave up its post, the cache took the real ID and the note did not, so every later command stopped with "Note/cache identity conflict".
 - The note is now recognized by its cached path and takes the real ID when its refresh is published. Its filename, Next action, Human notes and decision stay. A cache already stuck this way recovers on the next command, unless the post was also saved by its own link or already had another note. Those two still stop with the conflict, with the notes unchanged, and must be reconciled by hand.
