@@ -18,7 +18,8 @@ I save short videos that claim to teach something useful: a tool, a prompt, a wo
    "timestamp | URL"   ----->     dedupes, picks at most 10 sources, oldest unseen first
    to inbox.md                    downloads each video (yt-dlp, no cookies, sequential)
    in the vault                   transcribes locally (mlx-whisper, offline)
-                                  samples timestamped frames (ffmpeg)
+                                  samples timestamped frames (ffmpeg), with more
+                                    where the on-screen text changes fast
                                   for a carousel: fetches the slides (instaloader, no login)
                                     or uses screenshots from the vault's slides/ folder
                                   reads on-screen text with Apple Vision OCR,
@@ -101,7 +102,7 @@ The tests are all offline: simulated sources and fake subprocess and network bou
 - **Carousel fetching can break at any time.** Confirmed 2026-12-22 with instaloader 4.16.1: the finished code fetched a saved photo carousel without a login, 7 of 7 slides, and local OCR read text from every slide. An earlier test script did the same for three other carousels (24 of 24 slides). The screenshot route was checked on the same save, with the refusal staged and phone-sized stand-in images (PNG and HEIC) made from the slides. Screenshots taken on an iPhone, posts mixing photos and videos, and single photos have not been tried for real. When a fetch fails, the save can use screenshots instead; see [docs/setup.md](docs/setup.md#instagram-carousels).
 - **Not supported:** video slides inside a carousel (listed as gaps), TikTok photo posts, and Instagram `/share/` links to carousels when yt-dlp cannot tell which post they lead to.
 - **Public posts only.** No authenticated retrieval; private or removed posts stay blocked.
-- **Evidence has gaps.** Whisper mishears names, and OCR can miss or misread brief on-screen text (up to 24 frames per video, from scene changes plus sparse sampling). OCR locates text; confirm exact wording in the frame. Notes are meant to be reviewed, not trusted.
+- **Evidence has gaps.** Whisper mishears names, and OCR can miss or misread brief on-screen text (up to 48 frames per video, from scene changes, sparse sampling and a roughly once-a-second text scan). OCR locates text; confirm exact wording in the frame. Notes are meant to be reviewed, not trusted.
 - **One user, one Mac.** No scheduler, service, database or model API. Nothing runs unless I run it.
 - **No usage numbers here.** This README does not claim how many videos have been processed or how good the notes are; that has not been measured.
 - **Live path is untested in CI.** Retrieval depends on platforms that change; the tests pin the policy around it, not the platforms.

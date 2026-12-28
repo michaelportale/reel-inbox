@@ -37,3 +37,26 @@ class VisualCandidateTests(unittest.TestCase):
         self.assertIn(('github_repo', 'acme/widget'), by_key)
         self.assertLessEqual(len(candidates), 48)
         self.assertLessEqual(len(by_key['github_repo', 'acme/widget']), 4)
+
+    def test_single_frame_lead_is_marked_seen_once(self):
+        frames = [{'seconds': 1, 'lines': [{'text': 'acme/once'}, {'text': 'acme/twice'}]},
+                  {'seconds': 2, 'lines': [{'text': 'acme/twice acme/spoken acme/written'}]}]
+        leads = {c['value']: c for c in p.visual_candidates('acme/written', {'text': 'acme/spoken'}, frames)}
+        self.assertIs(leads['acme/once']['seen_once'], True)
+        for value in ('acme/twice', 'acme/spoken', 'acme/written'):
+            self.assertNotIn('seen_once', leads[value])
+
+    def test_presence_past_the_channel_cap_still_counts(self):
+        caption = ' '.join(f'acme/tool-{i}' for i in range(20))
+        frames = [{'seconds': 0, 'lines': [{'text': ' '.join(f'acme/other-{i}' for i in range(20))}]},
+                  {'seconds': 1, 'lines': [{'text': 'acme/other-0'}]},
+                  {'seconds': 2, 'lines': [{'text': 'acme/tool-19'}]}]
+        leads = {c['value']: c for c in p.visual_candidates(caption, {}, frames)}
+        self.assertNotIn('seen_once', leads['acme/other-0'])
+        frames[0]['lines'][0]['text'] = 'acme/tool-19'
+        leads = {c['value']: c for c in p.visual_candidates(caption, {}, frames[:1])}
+        self.assertNotIn('seen_once', leads['acme/tool-19'])
+
+    def test_one_slide_of_a_carousel_is_not_marked(self):
+        lead, = p.visual_candidates('', {}, [{'slide': 2, 'lines': [{'text': 'acme/widget'}]}])
+        self.assertNotIn('seen_once', lead)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-27 - Closer reading of text-heavy videos
+- Why: videos that flash a new list card every second or two lost much of their on-screen text.
+- Videos get a second pass at about one frame per second. Up to 24 more frames are kept where they show text the first frames missed, so evidence holds at most 48. Older preparations still verify.
+- The scan has 60 seconds. If it does not finish, the first frames are kept and the gap says so.
+- A repo or link read from only one video frame, and not in the caption or transcript, is marked `seen_once`.
+- Unit tests are synthetic. The ffmpeg command was also checked on generated test clips. Not tried on saved videos.
+
 ## 2026-12-27 - Dead saves no longer block retries
 - Why: one post that always needed a login stopped every run before the posts behind it, and posts that always failed for an unclear reason held all ten slots forever.
 - One login wall no longer stops the run; a second different post does.

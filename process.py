@@ -16,6 +16,7 @@ import math
 from pathlib import Path
 import re
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -59,6 +60,12 @@ QUESTION_LIMIT, SUCCESS_LIMIT, RESULT_LIMIT = 200, 300, 500
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
 MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'unknown'}
 SLIDE_LIMIT = 20
+# Evidence frames: up to 24 from scene cuts and coverage points, and up to 24 more from the text scan.
+FRAME_LIMIT = 48
+SCAN_LIMIT = 180
+# The closer text scan's own budget for extraction and reading, inside the source's deadline.
+SCAN_SECONDS = 60
+OCR_BATCH = 24
 SLIDE_PAGE_BYTES = 5 * 1024**2
 SLIDE_BYTES = 20 * 1024**2
 SLIDE_POST_BYTES = 100 * 1024**2
@@ -1202,10 +1209,12 @@ def visual_candidates(caption: str, transcript: dict, frames: list[dict]) -> lis
     """Normalized leads into the raw evidence. Reserve room for each channel."""
     leads = {}
     seen = {channel: set() for channel in ('caption', 'transcript', 'ocr')}
+    # Every place each lead turns up, counted past the caps that limit the evidence listed.
+    places = {}
 
-    def collect(text, location):
+    def collect(text, location, place):
         channel = location['source']
-        if not isinstance(text, str) or not text or len(seen[channel]) >= 16:
+        if not isinstance(text, str) or not text:
             return
         references = artifact_references(text)
         items = []
@@ -1227,12 +1236,13 @@ def visual_candidates(caption: str, transcript: dict, frames: list[dict]) -> lis
             if ref := memory_reference(match[0]):
                 items.append(('domain', urlsplit(ref).hostname))
         for key in items:
+            places.setdefault(key, set()).add(place)
             if key in seen[channel] or len(seen[channel]) >= 16:
                 continue
             seen[channel].add(key)
             leads.setdefault(key, []).append(location)
 
-    collect(caption, {'source': 'caption'})
+    collect(caption, {'source': 'caption'}, 'caption')
     segments = transcript.get('segments')
     if isinstance(segments, list) and any(isinstance(s, dict) and s.get('text') for s in segments):
         for segment in segments:
@@ -1241,13 +1251,19 @@ def visual_candidates(caption: str, transcript: dict, frames: list[dict]) -> lis
                 start = segment.get('start')
                 if type(start) in (int, float) and 0 <= start <= 600:
                     location['seconds'] = start
-                collect(segment.get('text'), location)
+                collect(segment.get('text'), location, 'transcript')
     else:
-        collect(transcript.get('text'), {'source': 'transcript'})
-    for frame in frames:
+        collect(transcript.get('text'), {'source': 'transcript'}, 'transcript')
+    for index, frame in enumerate(frames):
+        position = frame_position(frame)
+        # A repo on one slide of a carousel is normal, so only a video frame counts as a doubtful single read.
+        place = index if 'seconds' in position else 'slide'
         for line_number, line in enumerate(frame['lines'], 1):
-            collect(line['text'], {'source': 'ocr', **frame_position(frame), 'line': line_number})
-    return [{'kind': kind, 'value': value, 'evidence': evidence} for (kind, value), evidence in leads.items()]
+            collect(line['text'], {'source': 'ocr', **position, 'line': line_number}, place)
+    return [{'kind': kind, 'value': value, 'evidence': evidence,
+             **({'seen_once': True} if len(places[kind, value]) == 1
+                and type(next(iter(places[kind, value]))) is int else {})}
+            for (kind, value), evidence in leads.items()]
 
 
 def prior_note_summary(path: Path, document: dict) -> dict:
@@ -1308,7 +1324,7 @@ def source_text(entry: dict, work: Path) -> str:
     ocr = memory_asset_json(work, sid, assets.get('ocr'), 'ocr')
     frames = ocr.get('frames', [])
     if isinstance(frames, list):
-        for frame in frames[:24]:
+        for frame in frames[:FRAME_LIMIT]:
             lines = frame.get('lines', []) if isinstance(frame, dict) else []
             if isinstance(lines, list):
                 parts.extend(line.get('text') for line in lines[:128] if isinstance(line, dict))
@@ -1905,6 +1921,32 @@ def visual_sample_times(duration: float, scenes: list[float]) -> list[float]:
     return sorted(spaced)
 
 
+def scan_times(duration: float) -> list[float]:
+    """One sample per second, at most 180, spread evenly over longer videos."""
+    count = min(SCAN_LIMIT, math.ceil(duration))
+    return [duration * i / count for i in range(count)]
+
+
+def confident_words(item: dict) -> set[str]:
+    return {word for line in item['lines'] if line['confidence'] >= 0.5
+            for word in re.findall(r'[^\W\d_]{4,}', line['text'].lower())}
+
+
+def frames_worth_adding(base: list[set[str]], scan: list[set[str]], limit: int = 24) -> list[int]:
+    """Indexes of the scan frames that show the most text the other frames missed, in time order."""
+    # A word counts only if the frame before or after also has it, which removes most misreads.
+    confirmed = [words & set().union(*scan[max(i - 1, 0):i], *scan[i + 1:i + 2]) for i, words in enumerate(scan)]
+    covered = set().union(*base)
+    chosen = []
+    while confirmed and len(chosen) < limit:
+        best = max(range(len(confirmed)), key=lambda i: len(confirmed[i] - covered))
+        if len(confirmed[best] - covered) < 4:
+            break
+        chosen.append(best)
+        covered |= confirmed[best]
+    return sorted(chosen)
+
+
 # ffmpeg's showinfo logs both a header and one line per frame. Only frame lines carry evidence times.
 SHOWINFO_PTS = re.compile(r'\[Parsed_showinfo_[^\]]+\]\s+n:\s*\d+\s+pts:\s*-?\d+\s+pts_time:([0-9.eE+-]+)\s')
 # Probe only the local video containers accepted by the downloader, never playlists or network inputs.
@@ -1973,20 +2015,108 @@ def prepare_visual_text(media: Path, directory: Path, duration: float, deadline:
         frames.append({'seconds': actual, 'path': str(frame)})
     if not frames:
         raise InputError('No time-aligned video frame could be decoded.')
-    return frames, read_frames(frames, directory, deadline, caption, transcript, helper, gaps)
+    report = ocr_images(frames, helper, timeout=180, directory=directory, deadline=deadline)
+    frames = add_closer_frames(common, media, directory, duration, deadline, helper, frames, report, gaps)
+    return frames, write_ocr_report(report, frames, directory, deadline, caption, transcript, gaps)
+
+
+def add_closer_frames(common: list[str], media: Path, directory: Path, duration: float, deadline: float,
+                      helper: Path, frames: list[dict], report: dict, gaps: list[str]) -> list[dict]:
+    """Add the scan frames whose text the normal frames missed, with what was already read from them.
+
+    Returns all frames in time order and keeps report['frames'] aligned with them. A scan that
+    fails on its own leaves both as they were and records the gap.
+    """
+    folder = directory / 'text-scan'
+    if folder.is_symlink():
+        raise InputError('Unsafe scan folder.')
+    if folder.exists():
+        shutil.rmtree(folder)  # Left by an interrupted run.
+    folder.mkdir()
+    try:
+        try:
+            scanned, items = scan_video(common, media, folder, duration, deadline, helper)
+        except VisionSetupError:
+            raise
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            # The source's own deadline and disk limit still stop it; only the output cap is the scan's.
+            if isinstance(exc, BudgetExceeded) and exc.kind != 'metadata-output-limit':
+                raise
+            gaps.append('Closer text scan did not finish.')
+            return frames
+        pairs = list(zip(frames, report['frames']))
+        times = {frame['seconds'] for frame in frames}
+        for index in frames_worth_adding([confident_words(item) for item in report['frames']],
+                                         [confident_words(item) for item in items]):
+            frame = scanned[index]
+            if frame['seconds'] in times:
+                continue
+            times.add(frame['seconds'])
+            kept = directory / Path(frame['path']).name
+            if kept.is_symlink():
+                raise InputError('Unsafe frame destination.')
+            Path(frame['path']).replace(kept)
+            pairs.append(({**frame, 'path': str(kept)}, items[index]))
+        pairs.sort(key=lambda pair: pair[0]['seconds'])
+        report['frames'] = [item for _, item in pairs]
+        return [frame for frame, _ in pairs]
+    finally:
+        shutil.rmtree(folder)
+
+
+def scan_video(common: list[str], media: Path, folder: Path, duration: float, deadline: float,
+               helper: Path) -> tuple[list[dict], list[dict]]:
+    """One pass over the video at scan_times' spacing: each image, its real time and the text on it."""
+    ends = time.monotonic() + SCAN_SECONDS
+
+    def options(cmd):
+        remaining = ends - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(cmd, SCAN_SECONDS)
+        # The folder is inside the source's directory, so its images count toward the disk limit.
+        return {'timeout': remaining, 'directory': folder.parent, 'deadline': deadline, 'check': True}
+
+    times = scan_times(duration)
+    step = times[1] if len(times) > 1 else duration
+    # The first decoded frame of each step, so sparse or uneven frame rates cannot make the samples drift.
+    bucket = f'floor({{}}/{step:.6f}+0.001)'
+    select = f"select='isnan(prev_selected_t)+gt({bucket.format('t')},{bucket.format('prev_selected_t')})'"
+    cmd = common + ['-i', str(media), '-map', '0:v:0', '-an', '-vf', f'{select},scale=720:-2,showinfo',
+                    '-frames:v', str(len(times)), '-fps_mode', 'passthrough', '-q:v', '2',
+                    str(folder / 'visual-scan-%03d.jpg')]
+    stamps = [float(value) for value in SHOWINFO_PTS.findall(bounded_run(cmd, **options(cmd)).stderr)]
+    images = sorted(folder.glob('visual-scan-*.jpg'))
+    if len(images) > len(stamps) or not all(math.isfinite(second) and second >= 0 for second in stamps):
+        raise ValueError('unverified scan times')
+    frames = [{'seconds': second, 'path': str(image)} for second, image in zip(stamps, images)]
+    items = []
+    for start in range(0, len(frames), OCR_BATCH):
+        batch = frames[start:start + OCR_BATCH]
+        items += ocr_images(batch, helper, **options([str(helper)]))['frames']
+    return frames, items
+
+
+def ocr_images(frames: list[dict], helper: Path, **options) -> dict:
+    """Run the local helper over some images and check what it returns."""
+    try:
+        worker = bounded_run([str(helper), *[frame['path'] for frame in frames]], **options)
+    except OSError as exc:
+        raise VisionSetupError('Local OCR helper unavailable; see docs/setup.md.') from exc
+    if worker.returncode:
+        raise VisionSetupError('Local OCR helper unavailable; see docs/setup.md.')
+    return checked_ocr_report(worker.stdout, frames)
 
 
 def read_frames(frames: list[dict], directory: Path, deadline: float, caption: str, transcript: dict,
                 helper: Path, gaps: list[str]) -> Path:
     """OCR the prepared images and write the report that binds each one to its position."""
-    try:
-        worker = bounded_run([str(helper), *[frame['path'] for frame in frames]], timeout=180,
-                             directory=directory, deadline=deadline)
-    except OSError as exc:
-        raise VisionSetupError('Local OCR helper unavailable; see docs/setup.md.') from exc
-    if worker.returncode:
-        raise VisionSetupError('Local OCR helper unavailable; see docs/setup.md.')
-    report = checked_ocr_report(worker.stdout, frames)
+    report = ocr_images(frames, helper, timeout=180, directory=directory, deadline=deadline)
+    return write_ocr_report(report, frames, directory, deadline, caption, transcript, gaps)
+
+
+def write_ocr_report(report: dict, frames: list[dict], directory: Path, deadline: float, caption: str,
+                     transcript: dict, gaps: list[str]) -> Path:
+    """Bind each image's text to its position and hash, then save the report."""
     for item, frame in zip(report['frames'], frames):
         with Path(frame['path']).open('rb') as stream:
             item['image_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -2016,7 +2146,7 @@ def verify_visual_evidence(assets: dict, sid: str, work: Path, deadline: float |
         frames = assets['frames']
         if (ocr.name != 'ocr.json' or ocr.resolve() != ocr or not ocr.is_file()
                 or ocr.parent.parent != work.resolve() / 'assets' / sid
-                or not isinstance(frames, list) or not 1 <= len(frames) <= 24):
+                or not isinstance(frames, list) or not 1 <= len(frames) <= FRAME_LIMIT):
             raise ValueError('invalid OCR receipt')
         check_source_budget(ocr.parent, deadline=deadline)
         raw = ocr.read_bytes()
