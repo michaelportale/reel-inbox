@@ -223,4 +223,4 @@ Replace `POST_ID` with the ID from the post's link. If there is no folder yet, c
 
 If you reopen a published save whose folder is empty and the fetch is refused, the note stays as it is while the save waits. Add screenshots to finish it.
 
-Reopening keeps the note's path and your review decisions, including anything you added to Next action and Human notes under your own `## ` headings. Triage and publish the note again afterwards. Older `not-video` notes stay closed unless you reopen them this way.
+Reopening keeps the note's path and your review decisions, including anything you added to Next action and Human notes under your own `## ` headings. Triage and publish the note again afterwards. If a share link only now reveals its post, the note keeps its filename and takes the post's ID when you publish it. Older `not-video` notes stay closed unless you reopen them this way.

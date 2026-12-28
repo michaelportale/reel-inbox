@@ -178,7 +178,7 @@ The owner decides in chat. Never ask them to fill in a field or open a note to m
 
 For a new or republished note, add `"decision": {"choice": "trial", "said": "..."}` to its bundle item. Add `used_on` (`YYYY-MM-DD`, not in the future) only when the owner says when they used it; it sets `acted_on`.
 
-To record a decision on a published note without changing its text, write a JSON file in `.work/` and run `.venv/bin/python process.py --decide .work/FILE.json`:
+To record a decision on a published note without changing its text, write a JSON file in `.work/` and run `.venv/bin/python process.py --decide .work/FILE.json`. Use the `source_id` written in the note, which a reopened share link keeps until its refresh is published:
 
 ```json
 {"decisions": [{"source_id": "instagram-EXAMPLE", "expected_sha256": "SHA256_OF_THE_CURRENT_NOTE", "choice": "decline", "said": "THE_OWNERS_WORDS"}]}

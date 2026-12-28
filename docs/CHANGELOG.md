@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-27 - A reopened share link keeps its note
+- Why: a save published before its post was known has a `url-` ID. If a reopened link then gave up its post, the cache took the real ID and the note did not, so every later command stopped with "Note/cache identity conflict".
+- The note is now recognized by its cached path and takes the real ID when its refresh is published. Its filename, Next action, Human notes and decision stay. A cache already stuck this way recovers on the next command, unless the post was also saved by its own link or already had another note. Those two still stop with the conflict, with the notes unchanged, and must be reconciled by hand.
+- If the same post was also saved by its own link but has no note yet, both saves join under the existing note.
+- If that post already has another note, both notes stay as they are and the reopened save waits as `already-noted` until it is dropped.
+- A note whose link belongs to a different save is still refused.
+- Ledger rows that name the old `url-` ID in `sources` keep it.
+- Checked with synthetic tests only, not with real share links.
+
 ## 2026-12-27 - GitHub and article links
 - Why: some saves are a repository or an article, not a post, and those links closed as unsupported.
 - A link to any page in a GitHub repository is prepared from its description, license, last push date, archived flag and README. Other HTTPS pages are prepared from their text. Neither uses a login, cookie or token.
