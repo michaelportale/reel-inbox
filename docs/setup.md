@@ -93,7 +93,17 @@ Preview performs no retrieval or note writes and is not extraction evidence. `--
 
 The adapter ignores external downloader configuration and uses no browser cookies. Videos are capped at ten minutes; preparation monitors a 100 MiB media budget (conservatively including retained merge intermediates), 250 MiB source-run disk budget, 10 MiB JSON budget, 5 MiB subprocess output budget and fifteen-minute overall source deadline. Subprocesses are checked every 50 ms, so writes can briefly overshoot between checks or during process termination; this is not an OS disk quota. Limits stop the process group, preserve partial files and leave the source deferred without a completion receipt. Retrieval stays sequential with per-call timeouts. Completed downloads resume locally. Incomplete downloads renew signed media metadata on a later requested run. Transcript JSON is written atomically; malformed interrupted output is retained before regeneration.
 
-Temporary network, rate-limit, login and sync failures stay queued. Generic public extraction errors do not establish usable authenticated access and therefore do not qualify for automatic source-failure escalation. Policy tests exercise qualified escalation using simulations.
+Temporary network, rate-limit and sync failures stay queued. The run stops at once on a network or rate-limit error, and at the second post that needs a login.
+
+A post that needs a login, or fails with no clear reason, could be a problem on this Mac or on the site's side. It only counts against the post in a run where another post from the same platform downloaded its video or slides. Reused files and screenshots do not count. After three such runs the save closes as `blocked: retrieval-failed`.
+
+Every unfinished save that has been tried is listed under `waiting` in the run output, with what to do about it. They take turns, longest wait first. To give up on one:
+
+```sh
+.venv/bin/python process.py --drop instagram-POST_ID
+```
+
+It closes as `blocked: retrieval-failed` with the evidence `Closed by the owner.`, and the next run offers it for a note. `--reopen` brings it back.
 
 Note writes require expected content hashes and matching preparation run markers. Human decisions and protected sections survive refreshes; conflicts leave affected files intact. Publication is not a multi-file transaction.
 
@@ -171,6 +181,8 @@ Not supported:
 | `carousel-fetch-unavailable` | Instagram refused the fetch or gave an answer the tool could not read | Never |
 | `carousel-fetch-skipped` | Two other posts were refused earlier in the run, so this one was not asked for | Never |
 | `post-unavailable` | The post is gone or needs a login | After three separate runs |
+| `login` | The video path needs a login | After three runs in which another Instagram post downloaded |
+| `ambiguous` | The video path gave no clear reason | After three runs in which another Instagram post downloaded |
 | `carousel-not-readable` | Over a slide or size limit, or every slide is a video | After three separate runs |
 | `slides-not-synced` | A screenshot is not fully on the Mac or changed while being read, or the post's folder cannot be read | Never |
 | `screenshots-over-limit` | Too many screenshots, or too large | Never |

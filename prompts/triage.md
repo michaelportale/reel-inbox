@@ -26,11 +26,13 @@ Read existing notes before composing the bundle; do not silently refresh hashes 
 
 - Use resolved identity and existing note path. Preserve all original URL aliases in `source_urls` so cache loss does not create duplicates. Use `url-<SHA256(original URL)>` while identity is unknown. Report identity/path conflicts; do not invent a replacement note path.
 - `ready` or `partial` preparation means evidence is available, not that triage has finished. Reuse prepared assets on a later run if writing was interrupted.
-- Temporary offline, timeout, rate-limit, expired login, pending sync and unqualified extraction failures stay queued. No blocked note and no processed marker. A timeout does not prove source failure.
-- Stop on network loss, rate limits or login errors, leaving unattempted sources queued. A refused carousel fetch is different: that save waits and the batch continues. On expired authentication say exactly: **Re-login to the dedicated profile; affected links remain queued.** Respect any known retry-after timestamp on the next requested run.
+- Temporary offline, timeout, rate-limit, login, pending sync and unexplained extraction failures stay queued. No blocked note and no processed marker. A timeout does not prove source failure.
+- The run stops at once on network loss or a rate limit, and at the second post that needs a login, leaving unattempted sources queued. One login wall or a refused carousel fetch does not stop it: that save waits and the batch continues. Respect any known retry-after timestamp on the next requested run.
+- `waiting` in the manifest lists every unfinished save that has been tried, longest wait first, with `source_id`, `reason`, `days_waiting` and `advice`. Report each one with its `advice`.
 - Instagram carousels and single photos arrive as slide posts; see Slide posts below. Existing `blocked` / `not-video` notes stay closed. Reopen one only when the user asks for it.
 - Confirmed removed/private/unresolvable outcomes require positive evidence. A generic extractor message is insufficient.
-- `retrieval-failed` is allowed only after the script records three qualifying failures or refusals on separate runs. Explain: “Retrieval repeatedly failed; this is not a verdict on the content.” Do not retry within a run. Explicit reopening resets the allowance and preserves human decisions.
+- `retrieval-failed` is allowed only when the script records it: three failures or refusals on separate runs, or the owner dropping the save. A login or unexplained failure counts only in a run where another post from the same platform downloaded. Explain: “Retrieval repeatedly failed; this is not a verdict on the content.” If the evidence says `Closed by the owner.`, say that instead. Do not retry within a run. Explicit reopening resets the allowance and preserves human decisions.
+- Only when the owner says to give up on a waiting save, run `.venv/bin/python process.py --drop SOURCE_ID` (repeatable). The next run offers it in `pending_notes`. Never drop a save on your own judgment.
 
 ## Extract and judge
 
@@ -137,19 +139,9 @@ After each run, report every entry in `waiting_slides`. These saves are unfinish
 - `source_id`: the save. Use it with `--reopen` if the save later closes.
 - `saved_at` and `days_waiting`: when the user saved it, and its age in whole days.
 - `folder`: where the user can add screenshots. Give the full path. If it is null, the tool could not create or read the folder. Say so, and ask the user to check the vault's `slides/` folder in Finder.
-- `reason`: why it is waiting. Tell the user what to do:
-  - `carousel-fetch-unavailable`: Instagram refused the fetch, or the tool could not read its answer. The save is tried again on later runs and never closes for this reason. Offer the screenshot folder, and suggest checking for a newer instaloader release.
-  - `carousel-fetch-skipped`: this post was not asked for, because two others were refused earlier in the run. Do not call it refused. It goes ahead of the refused saves in the next run, so the user only needs to run again later.
-  - `post-unavailable`: the post is gone or needs a login. Three separate runs with this kind of failure close the save. Screenshots help only if the user can still open the post.
-  - `carousel-not-readable`: the post is over a slide or size limit, or every slide is a video. This also counts toward the three runs. The user can add up to 20 screenshots of the slides that matter.
-  - `slides-not-synced`: an image is not fully on this Mac or changed while being read, or the folder itself cannot be read. Ask the user to open the folder in Finder, download its images or fix its permissions, then run again.
-  - `screenshots-over-limit`: there are too many images, or they are too large. Limits are in `docs/setup.md`.
-  - `slide-images-unreadable`: OCR ran but could not read any image in the post. Offer the screenshot folder. If the images there are already screenshots, ask the user to replace them.
-  - `screenshots-changed`: its screenshots changed after preparation, and this run did not get to it. Run again.
-  - `never-attempted`: it has not been tried since it was saved or reopened. Run again.
-  - Anything else: report the reason as written. It is not a verdict on the post.
+- `reason`: why it is waiting. Tell the user what to do with the `advice` of the same `source_id` in `waiting`. A row that is not in `waiting` has not been tried yet, so the user only needs to run again.
 
-Pass on anything in `messages`. If one says the slides folder cannot be read, `waiting_slides` is incomplete, and screenshot saves cannot be published until the user fixes it. Also check `attempts`, where each entry has `source_id` and `temporary_reason`. If an entry waits as `carousel-fetch-skipped` but its `source_id` is not in `waiting_slides`, that save has no folder yet. Report it too. If one waits as `local-slide-write-error`, tell the user the Mac could not save the slides, and to check free disk space. Never delete or change files in the user's folder.
+Pass on anything in `messages`. If one says the slides folder cannot be read, `waiting_slides` is incomplete, and screenshot saves cannot be published until the user fixes it. Never delete or change files in the user's folder.
 
 ## Review conversation
 

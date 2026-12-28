@@ -20,7 +20,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Callable
+from typing import Callable, NamedTuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit, urljoin
 import socket
 import ssl
@@ -30,19 +30,12 @@ import threading
 import signal
 
 HEADER = 'Capture log — do not edit by hand; use source notes for decisions.'
-LOGIN_MESSAGE = 'Re-login to the dedicated profile; affected links remain queued.'
+LOGIN_MESSAGE = 'This post needs a login, which this tool does not use.'
 SLIDES_REFUSED_MESSAGE = ('Instagram refused the slide fetch. Add screenshots to the listed folder, '
                           'or check for a newer instaloader.')
 SLIDES_UNREADABLE_MESSAGE = 'The slides folder in the vault cannot be read. Check it in Finder.'
 TERMINAL = {'ready', 'partial', 'blocked'}
-STOP = {'network', 'rate-limit', 'login'}
 BLOCKED = {'not-video', 'removed', 'private', 'unresolved-url', 'retrieval-failed'}
-# Refusals that repeat identically on every run; without a cap they occupy batch slots forever.
-REFUSED = {'unsupported-url', 'unsupported-platform', 'unsafe-redirect', 'duration-limit',
-           'post-unavailable', 'carousel-not-readable'}
-# Why an image post is still waiting; the owner can usually help by adding screenshots.
-SLIDE_WAITING = {'carousel-fetch-unavailable', 'carousel-fetch-skipped', 'post-unavailable',
-                 'carousel-not-readable', 'slides-not-synced', 'screenshots-over-limit', 'slide-images-unreadable'}
 # What the owner can say about a save, and what each choice sets in its note.
 CHOICES = {
     'decline': {'review': 'skip', 'reference_only': False},
@@ -75,6 +68,100 @@ SF_DATALESS = 0x40000000
 # What the fetch worker may report besides a fetched or video post.
 SLIDE_FAILURES = {'rate-limit', 'network', 'timeout', 'post-unavailable', 'carousel-fetch-unavailable',
                   'carousel-not-readable', 'identity-conflict', 'local-slide-write-error', 'local-fetch-setup-error'}
+
+
+class Rule(NamedTuple):
+    """What one kind of failure does to the run and to the save that returned it."""
+    stops: str  # 'never', 'now', or 'second': at the second different post in a run
+    closes: str  # 'never', 'three-runs', or 'three-proven-runs': runs in which another post downloaded
+    takes_turn: bool  # False leaves the save its place in the queue
+    slides_help: bool  # whether screenshots can finish the save
+    advice: str
+
+
+def rule(advice: str, *, stops: str = 'never', closes: str = 'never', takes_turn: bool = True,
+         slides_help: bool = False) -> Rule:
+    return Rule(stops, closes, takes_turn, slides_help, advice)
+
+
+# A kind without a rule, such as one an older cache kept, never stops the run or closes a save.
+UNKNOWN_RULE = rule('The last attempt did not finish. It is tried again on a later run.')
+RULES = {
+    'rate-limit': rule('The site asked us to slow down, so the run stopped. Run again later.',
+                       stops='now', takes_turn=False),
+    'network': rule('The network could not be reached, so the run stopped. Check the connection and run again.',
+                    stops='now', takes_turn=False),
+    'login': rule('This post needs a login, which this tool does not use. It closes after three runs in which '
+                  'other posts from the same site downloaded; for an Instagram post you can open, screenshots '
+                  'in its slides folder also work.', stops='second', closes='three-proven-runs'),
+    'ambiguous': rule('The site gave no clear reason for the failure. It is tried again, and closes after three '
+                      'runs in which other posts from the same site downloaded.', closes='three-proven-runs'),
+    'timeout': rule('The request or the processing took too long. Run again.'),
+    'unsupported-url': rule("This link is not a kind of post the tool can read, so save the post's own link. "
+                            'This one closes after three runs.', closes='three-runs'),
+    'unsupported-platform': rule('This site is not supported, or TikTok is turned off in the config. The save '
+                                 'closes after three runs.', closes='three-runs'),
+    'unsafe-redirect': rule('The share link led somewhere the tool will not follow, so save the full post link. '
+                            'This one closes after three runs.', closes='three-runs'),
+    'duration-limit': rule('The video is longer than ten minutes or has no usable length. The save closes after '
+                           'three runs.', closes='three-runs'),
+    'post-unavailable': rule('The post is gone or needs a login, and the save closes after three runs. '
+                             'Screenshots help only if you can still open the post.',
+                             closes='three-runs', slides_help=True),
+    'carousel-not-readable': rule('The post is over a slide or size limit, or every slide is a video, and the '
+                                  'save closes after three runs. Add up to 20 screenshots of the slides that '
+                                  'matter.', closes='three-runs', slides_help=True),
+    'carousel-fetch-unavailable': rule('Instagram refused the slide fetch or gave an answer the tool could not '
+                                       'read. Add screenshots to the folder, or check for a newer instaloader.',
+                                       slides_help=True),
+    'carousel-fetch-skipped': rule('This post was not asked for, because two others were refused earlier in the '
+                                   'run. Run again later.', takes_turn=False, slides_help=True),
+    'slides-not-synced': rule('A screenshot is not fully on this Mac or changed while being read, or the folder '
+                              'cannot be read. Download its files or fix its permissions in Finder, then run '
+                              'again.', slides_help=True),
+    'screenshots-over-limit': rule('There are too many screenshots, or they are too large. Trim them to the '
+                                   'limits in docs/setup.md and run again.', slides_help=True),
+    'slide-images-unreadable': rule('Text recognition could not read any image in the post. Add screenshots to '
+                                    'its folder, or replace the ones there.', slides_help=True),
+    'screenshots-changed': rule('The screenshots changed after preparation and the save has not been prepared '
+                                'again yet. Run again.'),
+    'never-attempted': rule('This has not been tried since it was saved or reopened. Run again.'),
+    'identity-conflict': rule('What came back did not match the saved post, so none of it was used. Open the '
+                              'link to check which post it is.'),
+    'local-assets-unavailable': rule('Files prepared earlier are missing or changed. Restore them, or ask for '
+                                     'the save to be reopened.'),
+    'local-ocr-setup-error': rule('The local text recognition helper is missing or failed. Build it as '
+                                  'docs/setup.md describes, then run again.'),
+    'local-fetch-setup-error': rule('The slide fetcher could not run. Install the versions in requirements.txt, '
+                                    'then run again.'),
+    'local-slide-write-error': rule('This Mac could not save the slides. Free some disk space and run again.'),
+    'local-transcription-error': rule('Transcription failed on this Mac. Check the local model and run again.'),
+    'local-preparation-error': rule('Processing the files failed on this Mac. Check ffmpeg and free disk space, '
+                                    'then run again.'),
+    'unexpected-media-output': rule('The download produced files the tool did not expect, so they were not '
+                                    'used. Check for a newer yt-dlp.'),
+    'media-unavailable-or-size-limit': rule('No usable video file came down, possibly because it is over 100 MiB. '
+                                            'It is tried again; if it is too large, you can drop it.'),
+    'media-byte-limit': rule('The video is over the 100 MiB limit. It is tried again; you can drop it.'),
+    'source-disk-limit': rule('The files for this post went over the 250 MiB limit. It is tried again; you can '
+                              'drop it.'),
+    'derived-json-limit': rule("The post's data files went over the size limit. It is tried again; you can "
+                               'drop it.'),
+    'metadata-output-limit': rule('The downloader returned more output than the tool accepts. Check for a newer '
+                                  'yt-dlp.'),
+    'source-time-limit': rule('This post used up its fifteen minutes. Run again.'),
+}
+
+
+def rule_for(kind: str | None) -> Rule:
+    return RULES.get(kind, UNKNOWN_RULE)
+
+
+class Downloaded(dict):
+    """A result whose post's media or slides came over the network in this run.
+
+    The mark is the type rather than a key, so no receipt or cache can keep it for a later run.
+    """
 
 
 class InputError(ValueError):
@@ -720,6 +807,21 @@ def merge_media_metadata(target: dict, incoming: dict, *, preserve_current: bool
     validate_media_metadata(target)
 
 
+def count_failed_run(entry: dict, run_id: str) -> bool:
+    """Count this run against the save once, and report whether that makes three."""
+    if entry.get('last_counted_run_id') != run_id:
+        entry['ambiguous_failures'] = entry.get('ambiguous_failures', 0) + 1
+        entry['last_counted_run_id'] = run_id
+    return entry['ambiguous_failures'] >= 3
+
+
+def close_unretrieved(entry: dict, run_id: str, evidence: str) -> None:
+    entry.update(outcome='blocked', blocked_reason='retrieval-failed', temporary_reason=None,
+                 refresh_requested=False, evidence=evidence, preparation_run_id=run_id)
+    entry.pop('last_attempt_at', None)
+    entry.pop('screenshots_wanted', None)
+
+
 def apply_result(entry: dict, result: dict, run_id: str) -> dict:
     entry = copy.deepcopy(entry)
     merge_media_metadata(entry, result)
@@ -735,20 +837,57 @@ def apply_result(entry: dict, result: dict, run_id: str) -> dict:
     elif kind == 'blocked' and result.get('blocked_reason') in BLOCKED - {'retrieval-failed'} and result.get('evidence'):
         entry.update(outcome='blocked', blocked_reason=result['blocked_reason'],
                      evidence=result['evidence'], temporary_reason=None, refresh_requested=False)
-    elif kind in REFUSED or (kind == 'ambiguous' and all(
-            result.get(k) is True for k in ('network_usable', 'login_usable', 'source_specific'))):
-        if entry.get('last_counted_run_id') != run_id:
-            entry['ambiguous_failures'] = entry.get('ambiguous_failures', 0) + 1
-            entry['last_counted_run_id'] = run_id
-        if entry['ambiguous_failures'] >= 3:
-            reason = f' (last refusal: {kind})' if kind in REFUSED else ''
-            entry.update(outcome='blocked', blocked_reason='retrieval-failed', temporary_reason=None,
-                         refresh_requested=False,
-                         evidence='Retrieval repeatedly failed across three separate runs' + reason
-                                  + '; this is not a verdict on the content.')
+    elif rule_for(kind).closes == 'three-runs' and count_failed_run(entry, run_id):
+        close_unretrieved(entry, run_id, 'Retrieval repeatedly failed across three separate runs (last refusal: '
+                                         f'{kind}); this is not a verdict on the content.')
     if entry.get('outcome') in TERMINAL:
         entry['preparation_run_id'] = run_id
     return entry
+
+
+def platform_of(entry: dict) -> str | None:
+    """Read the platform from the post's identity or its link's host; never guess it."""
+    prefix = entry['source_id'].partition('-')[0]
+    if prefix in {'instagram', 'tiktok'}:
+        return prefix
+    return next((found for url in entry['source_urls'] if (found := parse_source_url(url)['platform'])), None)
+
+
+def count_proven_failures(cache: dict, attempts: list[dict], run_id: str) -> None:
+    """Count failures that another download on the same platform shows were not ours.
+
+    Updates the cache and the run's attempts, so both show the final outcome.
+    """
+    downloaded = [(platform_of(a), a['source_id']) for a in attempts if a.get('downloaded')]
+    known = entries_by_source(cache)
+    for attempt in attempts:
+        entry = copy.deepcopy(known[attempt['source_id']])
+        if entry.get('outcome') in TERMINAL or rule_for(entry.get('temporary_reason')).closes != 'three-proven-runs':
+            continue
+        platform = platform_of(entry)
+        if platform is None or not any(p == platform and sid != entry['source_id'] for p, sid in downloaded):
+            continue
+        if count_failed_run(entry, run_id):
+            close_unretrieved(entry, run_id, 'Retrieval failed in three runs in which other posts downloaded; '
+                                             'this is not a verdict on the content.')
+        save_entry(cache, entry)
+        mark = {'downloaded': True} if attempt.get('downloaded') else {}
+        attempt.clear()
+        attempt.update(copy.deepcopy(entry), **mark)
+
+
+def drop_sources(cache: dict, source_ids: set[str], run_id: str) -> None:
+    """Close waiting saves because the owner said to."""
+    known = entries_by_source(cache)
+    if missing := sorted(source_ids - known.keys()):
+        raise InputError('Cannot drop unknown sources: ' + ', '.join(missing))
+    if done := sorted(sid for sid in source_ids if known[sid].get('outcome') in TERMINAL):
+        raise InputError('Cannot drop sources that already have an outcome: ' + ', '.join(done))
+    for sid in source_ids:
+        entry = copy.deepcopy(known[sid])
+        close_unretrieved(entry, run_id, 'Closed by the owner.')
+        entry.update(processed=False, retry_after=None)
+        save_entry(cache, entry)
 
 
 def reopen_sources(cache: dict, source_ids: set[str], *, reason: str | None = None) -> None:
@@ -779,6 +918,7 @@ def run_batch(selected: list[dict], fetch: Callable, cache: dict, run_id: str,
     persist = persist or (lambda state: None)
     manifest = {'run_id': run_id, 'attempts': [], 'unattempted': [], 'messages': []}
     seen = set()
+    login_walls = 0
     for index, capture in enumerate(selected):
         sid = capture['source_id']
         entry = copy.deepcopy(entries_by_source(cache).get(sid, initial_entry(capture)))
@@ -814,24 +954,30 @@ def run_batch(selected: list[dict], fetch: Callable, cache: dict, run_id: str,
         entry = apply_result(entry, result, run_id)
         if result.get('screenshots_wanted'):
             entry['screenshots_wanted'] = True
-        # Unfinished slide saves take turns, so ten failing ones cannot hold every batch slot. A rate limit
-        # or lost network says nothing about the save, so it keeps the place it had.
-        # A save that has taken a turn keeps taking them, even when a later run never gets as far as its slides.
+        # Unfinished saves take turns, longest wait first, so failing ones cannot hold every batch slot.
+        # A post passed over for slides has not had its turn, whatever its video attempt said.
+        failure = rule_for(result['kind'])
         if entry.get('outcome') in TERMINAL:
             entry.pop('last_attempt_at', None)
             entry.pop('screenshots_wanted', None)
-        elif result.get('slide_attempt', 'last_attempt_at' in entry) and result['kind'] not in {'rate-limit', 'network'}:
+        elif failure.takes_turn and result.get('slide_attempt', True):
             entry['last_attempt_at'] = (now or datetime.now(timezone.utc)).isoformat()
         save_entry(cache, entry)
         if result['kind'] == 'rate-limit' and result.get('retry_after'):
             cache['retry_after'] = result['retry_after']
         persist(cache)
-        manifest['attempts'].append(copy.deepcopy(entry))
-        if result['kind'] in STOP:
+        attempt = copy.deepcopy(entry)
+        if isinstance(result, Downloaded):
+            attempt['downloaded'] = True  # Proof for this run only, so it is never cached.
+        manifest['attempts'].append(attempt)
+        login_walls += failure.stops == 'second'
+        if failure.stops == 'now' or (failure.stops == 'second' and login_walls == 2):
             manifest['unattempted'] = [c['source_id'] for c in selected[index + 1:]]
             if result['kind'] == 'login':
                 manifest['messages'].append(LOGIN_MESSAGE)
             break
+    count_proven_failures(cache, manifest['attempts'], run_id)
+    persist(cache)
     return manifest
 
 
@@ -2003,6 +2149,11 @@ class PublicInstagramAdapter:
             return False
 
     def prepare(self, capture: dict) -> dict:
+        self.downloaded = False
+        result = self._prepare(capture)
+        return Downloaded(result) if self.downloaded else result
+
+    def _prepare(self, capture: dict) -> dict:
         if self.deadline is None:
             self.deadline = time.monotonic() + 900
         sid = capture['source_id']
@@ -2048,7 +2199,8 @@ class PublicInstagramAdapter:
             # Receipt is written only after the downloader has returned success;
             # merely finding a partial media file is not proof of completion.
             downloaded = directory / 'download-complete.json'
-            if not downloaded.exists():
+            fetching = not downloaded.exists()
+            if fetching:
                 download = bounded_run(self.download_command(metadata, directory),
                                        text=True, timeout=180, deadline=self.deadline,
                                        directory=directory, media_limit=100 * 1024**2)
@@ -2058,6 +2210,7 @@ class PublicInstagramAdapter:
                 atomic_write(downloaded, json.dumps({'source_id': sid}))
             media = next((directory / f'media.{ext}' for ext in ('mp4', 'webm', 'mkv')
                           if (directory / f'media.{ext}').is_file()), None)
+            self.downloaded = fetching and media is not None
             if self.platform == 'tiktok':
                 candidates = list(directory.glob('media.*'))
                 expected = {media.name} if media else set()
@@ -2289,6 +2442,22 @@ def changed_screenshots_message(sid: str, queued: bool) -> str:
         'The save is no longer in inbox.md, so save the post again, then run process.py before publishing.')
 
 
+def days_waiting(entry: dict, now: datetime) -> int:
+    return max(0, (now - timestamp(entry['saved_at'])).days)
+
+
+def waiting_saves(cache: dict, now: datetime) -> list[dict]:
+    """List every unfinished save that has been tried, longest wait first, with what to do about it."""
+    tried = [entry for entry in entries_by_source(cache).values()
+             if entry.get('outcome') not in TERMINAL and entry.get('attempted')]
+    rows = []
+    for entry in sorted(tried, key=lambda e: timestamp(e['saved_at'])):
+        reason = entry.get('temporary_reason') or 'never-attempted'
+        rows.append({'source_id': entry['source_id'], 'reason': reason, 'advice': rule_for(reason).advice,
+                     'days_waiting': days_waiting(entry, now)})
+    return rows
+
+
 def waiting_slides(cache: dict, slides_root: Path, now: datetime) -> list[dict]:
     """List the unfinished saves that screenshots can help, oldest first. The folder is None if there is none."""
     rows = []
@@ -2302,7 +2471,7 @@ def waiting_slides(cache: dict, slides_root: Path, now: datetime) -> list[dict]:
         if folder is None and not entry.get('screenshots_wanted'):
             continue
         rows.append({'source_id': sid, 'saved_at': entry['saved_at'],
-                     'days_waiting': max(0, (now - timestamp(entry['saved_at'])).days),
+                     'days_waiting': days_waiting(entry, now),
                      'reason': entry.get('temporary_reason') or 'never-attempted',
                      'folder': str(folder.absolute()) if folder else None})
     return sorted(rows, key=lambda row: timestamp(row['saved_at']))
@@ -2382,9 +2551,10 @@ class InstagramSlideAdapter:
             frames, videos, expected = fetched_frames(data, directory)
         except (OSError, ValueError, KeyError, TypeError):
             return {'kind': 'local-preparation-error'}
-        return self.finish(sid, directory, frames, caption=data['caption'], expected=expected, source='fetched',
-                           media_kind='mixed' if videos else 'image' if expected == 1 else 'carousel',
-                           gaps=[f'Slide {n} is a video and was not read.' for n in videos], extra={})
+        result = self.finish(sid, directory, frames, caption=data['caption'], expected=expected, source='fetched',
+                             media_kind='mixed' if videos else 'image' if expected == 1 else 'carousel',
+                             gaps=[f'Slide {n} is a video and was not read.' for n in videos], extra={})
+        return Downloaded(result) if frames else result
 
     def offer_folder(self, capture: dict) -> Path | None:
         """Make the folder a user can drop screenshots into, without touching one that exists."""
@@ -2584,9 +2754,8 @@ class MediaAdapter:
             return self._attempt(self.instagram.prepare, capture)
 
         def slide_result(result, asked=True):
-            # The kind alone does not say which path failed, and only slide saves take turns in the queue.
-            # A save that was passed over has not had its turn.
-            return result if result['kind'] in {'ready', 'partial'} else {**result, 'slide_attempt': asked}
+            # A save passed over for slides has not had its turn, and the kind alone does not say so.
+            return result if result['kind'] in {'ready', 'partial'} else type(result)(result, slide_attempt=asked)
 
         if (supplied := self.slides.from_folder(capture)) is not None:
             return slide_result(supplied)
@@ -2625,7 +2794,7 @@ class MediaAdapter:
                          and not slides['kind'].startswith('local-'))
         if result == unavailable or (slides_failed and result['kind'] not in {'ready', 'partial'}):
             self.slides.offer_folder(capture)
-            result = {**result, 'screenshots_wanted': True}  # Listed for the owner even if no folder could be made.
+            result = type(result)(result, screenshots_wanted=True)  # Listed for the owner even if no folder could be made.
         return slide_result(result, asked=not skipped)
 
 
@@ -2865,12 +3034,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--model', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--output', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--reopen', action='append', default=[], metavar='SOURCE_ID', help='Explicitly reset a source retry allowance.')
+    parser.add_argument('--drop', action='append', default=[], metavar='SOURCE_ID',
+                        help='Close a waiting save because the owner said to.')
     args = parser.parse_args(argv)
     # An empty code is still a request for the worker, not for a full run.
     fetching = args.fetch_slides is not None
     asking = args.known is not None
     if sum(bool(mode) for mode in (args.preview, args.publish, args.decide, asking, args.transcribe, fetching)) > 1:
         parser.error('--preview, --publish, --decide, --known, --transcribe and --fetch-slides are mutually exclusive.')
+    if args.drop and (args.reopen or any((args.preview, args.publish, args.decide, asking, args.transcribe, fetching))):
+        parser.error('--drop cannot be combined with another mode or --reopen.')
     if args.reopen and (args.decide or asking):
         parser.error(f"{'--decide' if args.decide else '--known'} cannot be combined with --reopen.")
     if args.preview and (not args.inbox or not args.notes):
@@ -2898,8 +3071,9 @@ def main(argv: list[str] | None = None) -> int:
             if not config_path.is_file():
                 raise InputError('Live retrieval is not enabled without local configuration; see docs/setup.md.')
             config = json.loads(config_path.read_text())
-            # Recording or looking up a decision transcribes nothing, so it needs no model.
-            vault, model = Path(config['vault']), None if args.decide or asking else Path(config['model'])
+            # Recording, looking up or dropping transcribes nothing, so it needs no model.
+            vault = Path(config['vault'])
+            model = None if args.decide or asking or args.drop else Path(config['model'])
             provider = config.get('agent_provider')
             if provider is not None and (not isinstance(provider, str) or not provider.strip()):
                 raise InputError('agent_provider must be a nonempty name, or omitted.')
@@ -2924,13 +3098,19 @@ def main(argv: list[str] | None = None) -> int:
         args.work_dir.mkdir(parents=True, exist_ok=True)
         with run_lock(args.work_dir / 'process.lock'):
             captures = read_snapshot(args.inbox)
-            prior_index = None if args.preview or args.publish or args.decide else []
+            prior_index = None if args.preview or args.publish or args.decide or args.drop else []
             # Read before retrieval, so a damaged ledger stops the run before any work is spent.
             ledger = None if prior_index is None else read_ledger(vault / 'ledger.json')
             state = reconcile_notes(args.notes, read_cache(args.work_dir / 'url-cache.json'), prior_index=prior_index)
             if args.reopen:
                 reopen_sources(state, set(args.reopen))
             now = datetime.now(timezone.utc)
+            run_id = now.strftime('%Y%m%dT%H%M%SZ-') + uuid4().hex[:12]
+            if args.drop:
+                drop_sources(state, set(args.drop), run_id)
+                write_cache(args.work_dir / 'url-cache.json', state)
+                print(json.dumps({'mode': 'dropped', 'closed': sorted(set(args.drop))}, indent=2))
+                return 0
             if args.decide:
                 recorded = record_decisions(json.loads(args.decide.read_text()), vault, now)
                 print(json.dumps({'mode': 'decided', **recorded}, indent=2))
@@ -2948,7 +3128,6 @@ def main(argv: list[str] | None = None) -> int:
                 write_cache(args.work_dir / 'url-cache.json', state)
                 print(json.dumps({'mode': 'published', **published, 'summary': {**summarize(captures, state), **note_counts(args.notes)}}, indent=2))
                 return 0
-            run_id = now.strftime('%Y%m%dT%H%M%SZ-') + uuid4().hex[:12]
             manifest_path = args.work_dir / f'manifest-{run_id}.json'
             unreadable = not args.preview and slides_unreadable(vault / 'slides')
             unqueued = set()
@@ -2966,6 +3145,7 @@ def main(argv: list[str] | None = None) -> int:
                                        tiktok_enabled=config.get('tiktok_enabled') is True)
                 batch = run_batch(selected, adapter.prepare, state, run_id, resolve=adapter.resolve,
                                   persist=lambda s: write_cache(args.work_dir / 'url-cache.json', s), now=now)
+                batch['waiting'] = waiting_saves(state, now)
                 batch['waiting_slides'] = waiting_slides(state, vault / 'slides', now)
                 if any(row['reason'] == 'carousel-fetch-unavailable' for row in batch['waiting_slides']):
                     batch['messages'].append(SLIDES_REFUSED_MESSAGE)

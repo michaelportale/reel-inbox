@@ -1199,15 +1199,16 @@ class SlideRoutingTests(unittest.TestCase):
         captures = [self.capture(f'p/C{n}/', f'2026-11-{n + 1:02d}T00:00:00Z') for n in range(10)]
         captures.append(self.capture('reel/R/', '2026-11-20T00:00:00Z'))
         self.videos.update({f'C{n}': NOT_VIDEO for n in range(10)}, R='ERROR: something else')
-        cache = p.new_cache()
+        cache, missed = p.new_cache(), False
         for run, outcome in enumerate(('unknown', 'unknown', 'unknown', 'timeout', 'timeout', 'identity-conflict')):
             self.slides.update({f'C{n}': {'outcome': outcome} for n in range(10)})
             tried = [entry['source_id'] for entry in self.run_batch(captures, cache)['attempts']]
             with self.subTest(run=run):
-                # The first run is all new saves, oldest first; after that the reel is never passed over.
-                self.assertEqual('instagram-R' in tried, run > 0)
+                # Ten saves fill a run, so the reel can be passed over, but never twice in a row.
+                self.assertTrue('instagram-R' in tried or not missed)
+            missed = 'instagram-R' not in tried
         entries = p.entries_by_source(cache)
-        self.assertNotIn('last_attempt_at', entries['instagram-R'])
+        self.assertIn('last_attempt_at', entries['instagram-R'])
         self.assertFalse(any('slide_attempt' in entry for entry in entries.values()))
 
     def test_failing_screenshots_give_up_their_turn(self):
@@ -1277,8 +1278,9 @@ class SlideRoutingTests(unittest.TestCase):
                 self.slides['A'] = {'outcome': answer}
                 self.assertEqual(self.run_batch(captures, cache)['attempts'][-1]['temporary_reason'], answer)
                 self.assertEqual(p.entries_by_source(cache)['instagram-A']['last_attempt_at'], stamp)
+                # The reel took its turn in the same run as the carousel, so the older save is first again.
                 self.assertEqual([c['source_id'] for c in p.select_batch(captures, cache, self.now)],
-                                 ['instagram-R', 'instagram-A'])
+                                 ['instagram-A', 'instagram-R'])
                 fresh = p.new_cache()
                 self.run_batch(captures[:1], fresh)
                 self.assertNotIn('last_attempt_at', p.entries_by_source(fresh)['instagram-A'])
@@ -1314,7 +1316,7 @@ class SlideRoutingTests(unittest.TestCase):
                    'huge': 'screenshots-over-limit'}
         self.assertEqual({'post-unavailable', 'carousel-not-readable', 'carousel-fetch-skipped',
                           'slide-images-unreadable', *waiting.values()},
-                         p.SLIDE_WAITING)
+                         {kind for kind, rule in p.RULES.items() if rule.slides_help})
         for code, kind in waiting.items():
             with self.subTest(kind):
                 captures, cache = [self.capture(f'p/{code}/')], p.new_cache()
@@ -1415,7 +1417,11 @@ class SlideRoutingTests(unittest.TestCase):
         self.run_batch(captures, cache)
         self.assertEqual([c['source_id'] for c in p.select_batch(captures, cache, self.now)],
                          ['instagram-R0', 'instagram-R1', 'instagram-R2'])
-        self.assertFalse(any('last_attempt_at' in entry for entry in cache['urls'].values()))
+        # A tried reel now goes behind an untried one, even an older tried one.
+        new = self.capture('reel/New/', '2026-12-19T00:00:00Z')
+        self.assertEqual([c['source_id'] for c in p.select_batch([*captures, new], cache, self.now)],
+                         ['instagram-New', 'instagram-R0', 'instagram-R1', 'instagram-R2'])
+        self.assertTrue(all('last_attempt_at' in entry for entry in cache['urls'].values()))
 
     def test_turns_compare_moments_not_text(self):
         captures = [self.capture('p/A/'), self.capture('p/B/')]

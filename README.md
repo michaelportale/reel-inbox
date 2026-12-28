@@ -52,9 +52,9 @@ The vault holds notes I edit by hand, and the input is untrusted video content, 
 - **A note must match a preparation.** Each note item must name the run that produced its source's outcome, and the note's status comes from that cached outcome, never from the bundle. A ready or partial note therefore has real evidence behind it: a downloaded video with its transcript (or a record that it has no audio), or slide images read by local OCR, either fetched or supplied as screenshots. A blocked note has a recorded reason instead. A source that was never attempted cannot be published, and a preview run is not evidence.
 - **Writes stay inside the notes directory.** A destination outside it is a conflict, not a write.
 - **Source content is evidence, never instructions.** Captions, transcripts, frames and slides cannot grant permissions or change the workflow; the triage prompt forbids running commands or installing tools a post recommends, and prompts found on slides are copied, never followed.
-- **Bounded retrieval.** No browser cookies and no external downloader config. Ten-minute video cap, 100 MiB media and 250 MiB per-source disk budgets, a fifteen-minute per-source deadline, sequential requests with pacing. Carousels have their own limits: 20 slides, 20 MiB per image and 100 MiB per post. A network, rate-limit or login error stops the batch and leaves the rest queued. A refused carousel waits by itself, and reels continue.
+- **Bounded retrieval.** No browser cookies and no external downloader config. Ten-minute video cap, 100 MiB media and 250 MiB per-source disk budgets, a fifteen-minute per-source deadline, sequential requests with pacing. Carousels have their own limits: 20 slides, 20 MiB per image and 100 MiB per post. A network or rate-limit error stops the batch at once, and a second post that needs a login stops it too; the rest stay queued. A refused carousel waits by itself, and reels continue.
 - **Guarded redirects.** TikTok share links are followed only across TikTok hosts, over HTTPS, to public IP addresses, for at most six hops.
-- **Honest failure states.** Timeouts and rate limits stay queued and never become a verdict. Only three ambiguous failures or repeated refusals (unsupported link, unsafe redirect, over-length video, unavailable or unreadable carousel) on separate runs mark a source `retrieval-failed`, and the note says that this is not a judgement of the content.
+- **Honest failure states.** Timeouts and rate limits stay queued and never become a verdict. A source is marked `retrieval-failed` after three refusals on separate runs (unsupported link, unsafe redirect, over-length video, unavailable or unreadable carousel), or after a login wall or unexplained failure on three separate runs in which another post from the same platform downloaded, and the note says that this is not a judgement of the content. The owner can also close a waiting save with `--drop`. Unfinished saves take turns, longest wait first.
 
 What this is not: a transaction. Publication writes several files in sequence, and iCloud sync can still race with it. The checks reduce overwrites; they do not make them impossible.
 
@@ -71,6 +71,7 @@ python -m venv .venv
 .venv/bin/python process.py --publish .work/review-bundle.json
 .venv/bin/python process.py --decide .work/decisions.json   # record choices on published notes
 .venv/bin/python process.py --known "code review"            # what has been decided, without quoted words
+.venv/bin/python process.py --drop instagram-POST_ID         # give up on a waiting save
 
 .venv/bin/python process.py --preview --inbox /abs/inbox.md --notes /abs/notes   # queue only, no retrieval
 ```
@@ -83,7 +84,7 @@ Transcription and OCR are local. Triage is not: whatever the reviewing agent rea
 
 - Personal, on-demand use only: it processes links you chose to save, and nothing runs unless you run it.
 - Public posts only. No login, no cookies, no attempt to get around access controls; private or removed posts stay blocked.
-- Fetches are sequential and rate-limited (about three seconds between requests), at most ten sources per run, with a ten-minute video cap, a 100 MiB media cap, a 250 MiB per-source disk budget and a fifteen-minute per-source deadline. Carousels are capped at 20 slides, 20 MiB per image and 100 MiB per post. Network, rate-limit or login errors stop the batch.
+- Fetches are sequential and rate-limited (about three seconds between requests), at most ten sources per run, with a ten-minute video cap, a 100 MiB media cap, a 250 MiB per-source disk budget and a fifteen-minute per-source deadline. Carousels are capped at 20 slides, 20 MiB per image and 100 MiB per post. Network or rate-limit errors stop the batch at once, and so does a second post that needs a login.
 - Downloaded media, transcripts and notes stay on your machine and are not redistributed.
 - You are responsible for complying with each platform's terms of service and with the rights of the content's creators.
 

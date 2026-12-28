@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-27 - Dead saves no longer block retries
+- Why: one post that always needed a login stopped every run before the posts behind it, and posts that always failed for an unclear reason held all ten slots forever.
+- One login wall no longer stops the run; a second different post does.
+- Login and unexplained failures now close as `retrieval-failed`, but only after three runs in which another post from the same platform downloaded.
+- Every unfinished save takes turns, longest wait first. The manifest lists them under `waiting` with advice.
+- `process.py --drop SOURCE_ID` closes a waiting save when the owner says so.
+- Checked with synthetic tests only. Not tried on the real vault.
+
 ## 2026-12-27 - Small trials
 - Why: some keeps are only settled by trying the tool, and two tools with one job are best compared on the same task.
 - Bundles and `--decide` files take `trials`: open one (one or two tools, 5 to 240 minutes, a success test and a project name) or close it with a result and an optional winner. Both need the owner's words.

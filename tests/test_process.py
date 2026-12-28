@@ -101,19 +101,6 @@ class QueueTests(unittest.TestCase):
 
 
 class RetryTests(unittest.TestCase):
-    def ambiguous(self):
-        return {'kind': 'ambiguous', 'network_usable': True, 'login_usable': True,
-                'source_specific': True}
-
-    def test_three_separate_runs_escalate_but_same_run_cannot_count_twice(self):
-        e = entry(capture('A'))
-        for run, expected in [('one', 1), ('one', 1), ('two', 2), ('three', 3)]:
-            e = p.apply_result(e, self.ambiguous(), run)
-            self.assertEqual(e['ambiguous_failures'], expected)
-        self.assertEqual(e['outcome'], 'blocked')
-        self.assertEqual(e['blocked_reason'], 'retrieval-failed')
-        self.assertFalse(e['processed'])
-
     def test_temporary_and_unproven_ambiguous_never_block(self):
         for kind in ['network', 'timeout', 'rate-limit', 'login', 'sync', 'ambiguous']:
             e = entry(capture('A'))
@@ -159,7 +146,7 @@ class RetryTests(unittest.TestCase):
                 self.assertEqual(result['outcome'], expected)
 
     def test_stop_errors_leave_unattempted_queued_and_preserve_retry_after(self):
-        for kind in ['network', 'rate-limit', 'login']:
+        for kind in ['network', 'rate-limit']:
             state = cache()
             selected = p.select_batch([capture('A'), capture('B')], state, NOW)
             calls = []
@@ -168,8 +155,6 @@ class RetryTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertFalse(state['urls'].get(key(capture('B')), {}).get('attempted', False))
             self.assertEqual(result['unattempted'], ['instagram-B'])
-            if kind == 'login':
-                self.assertIn('Re-login to the dedicated profile; affected links remain queued.', result['messages'])
             if kind == 'rate-limit':
                 self.assertEqual(state['retry_after'], '2026-10-16T12:00:00Z')
 
@@ -180,7 +165,7 @@ class RetryTests(unittest.TestCase):
         state = cache()
         calls = []
         result = p.run_batch(p.select_batch([a, b], state, NOW),
-            lambda c: calls.append(c) or self.ambiguous(), state, 'run',
+            lambda c: calls.append(c) or {'kind': 'duration-limit'}, state, 'run',
             resolve=lambda c: {'source_id': 'instagram-SAME'})
         self.assertEqual(len(calls), 1)
         self.assertEqual(state['urls'][key(a)]['ambiguous_failures'], 1)
