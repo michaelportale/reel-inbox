@@ -2,7 +2,7 @@
 
 Turns the Instagram videos, Instagram carousels, TikTok videos, GitHub repositories and articles I save into reviewed Markdown notes in an Obsidian vault. Saved posts rarely get opened again; this checks each one's claim and tells you whether it is worth your time. Licensed under the [MIT License](LICENSE).
 
-**Status:** a personal tool I run on demand on one Mac. Public Instagram videos and (opt-in) TikTok videos work end to end. Instagram photo carousels work by fetching the slides or by adding screenshots. GitHub repositories and web pages are new and so far covered by offline tests only. What has been confirmed so far is under [Limits](#limits). The offline test suite covers the queue, the safety checks and the publisher; the live retrieval path is not exercised in CI.
+**Status:** a personal tool I run on demand on one Mac. Public Instagram videos and (opt-in) TikTok videos work end to end. Instagram photo carousels work by fetching the slides or by adding screenshots. GitHub repositories and web pages are new: one of each has been prepared for real. What has been confirmed so far is under [Limits](#limits). The offline test suite covers the queue, the safety checks and the publisher; the live retrieval path is not exercised in CI.
 
 ## Problem
 

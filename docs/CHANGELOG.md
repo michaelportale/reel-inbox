@@ -8,7 +8,8 @@
 - Links that closed as unsupported stay closed. `--reopen` reads them now. YouTube is still unsupported.
 - More GitHub pages, such as `/explore` and `/apps`, are no longer mistaken for repositories in notes and the ledger.
 - Pages are left out of the carousel shares.
-- Checked with synthetic tests only. No real repository or article has been fetched yet.
+- A malformed page or answer costs only its own save, never the run, and no answer can send much more than the 2 MiB limit. A page is asked for with its query exactly as saved, apart from tracking parts.
+- Tried on 2026-12-27, before that last fix: one public repository and one public article (which redirected) were prepared in a scratch folder. Both were ready with checked evidence, in about 10 seconds together. Everything else is checked with synthetic tests only.
 
 ## 2026-12-27 - Closer reading of text-heavy videos
 - Why: videos that flash a new list card every second or two lost much of their on-screen text.

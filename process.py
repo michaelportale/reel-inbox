@@ -26,7 +26,7 @@ import subprocess
 import sys
 import time
 from typing import Callable, NamedTuple
-from urllib.parse import parse_qsl, quote, urldefrag, urlencode, urlsplit, urlunsplit, urljoin
+from urllib.parse import parse_qsl, quote, unquote_plus, urldefrag, urlencode, urlsplit, urlunsplit, urljoin
 import socket
 import ssl
 import ipaddress
@@ -68,6 +68,7 @@ MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'page', 'unknown'}
 PLATFORMS = {'instagram', 'tiktok', 'github', 'web'}
 PAGE_BYTES = 2 * 1024**2
 PAGE_SECONDS = 20  # For one whole request, however slowly its bytes arrive.
+PAGE_OVERHEAD = 256 * 1024  # What an answer may add to its body in headers and chunk framing.
 PAGE_REDIRECTS = 5
 PAGE_CHARACTERS = 200
 PAGE_MATCH_CHARACTERS = 512 * 1024  # Long enough for a list of hundreds of tools, short enough to match quickly.
@@ -415,11 +416,21 @@ def url_hash(url: str) -> str:
     return hashlib.sha256(url.encode('utf-8')).hexdigest()
 
 
+def is_tracking(name: str) -> bool:
+    return name.lower() in {'igsh', 'igshid', 'fbclid'} or name.lower().startswith('utm_')
+
+
 def clean_url(url: str) -> str:
     parts = urlsplit(url)
-    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
-             if k.lower() not in {'igsh', 'igshid', 'fbclid'} and not k.lower().startswith('utm_')]
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if not is_tracking(k)]
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
+def page_url(url: str) -> str:
+    """The link to fetch: no fragment or tracking pairs, and every other byte as saved, since a site may need it."""
+    base, _, query = url.partition('#')[0].partition('?')
+    pairs = [pair for pair in query.split('&') if not is_tracking(unquote_plus(pair.partition('=')[0]))]
+    return base + ('?' + '&'.join(pairs) if any(pairs) else '')
 
 
 TIKTOK_HOSTS = {'tiktok.com', 'www.tiktok.com', 'm.tiktok.com', 'vm.tiktok.com', 'vt.tiktok.com'}
@@ -484,7 +495,7 @@ def parse_source_url(url: str) -> dict:
                           retrieval_url='https://github.com/' + repo)
         else:
             result.update(platform='web', kind='canonical', source_id='url-' + url_hash(url),
-                          retrieval_url=urldefrag(clean_url(url)).url)
+                          retrieval_url=page_url(url))
     return result
 
 
@@ -506,7 +517,7 @@ def is_public_address(value: str) -> bool:
         return False
     if address.version == 4:
         return True
-    if address.is_site_local:
+    if address.is_site_local or address in ipaddress.ip_network('::ffff:0:0:0/96'):  # The second is IPv4-translated.
         return False
     embedded = address.ipv4_mapped or address.sixtofour
     # NAT64, and the old IPv4-compatible form, keep the IPv4 address in the last 32 bits.
@@ -554,9 +565,12 @@ def https_head(url: str, address: str) -> dict:
 
 
 class DeadlineSocket(io.RawIOBase):
-    """The part of a socket http.client needs, with one deadline for the request instead of one for each read."""
-    def __init__(self, sock: socket.socket, deadline: float):
-        self.sock, self.deadline = sock, deadline
+    """The part of a socket http.client needs, with one deadline and one byte limit for the whole answer.
+
+    http.client trusts the sizes an answer states, so only a count of what arrives can bound it.
+    """
+    def __init__(self, sock: socket.socket, deadline: float, limit: int):
+        self.sock, self.deadline, self.left = sock, deadline, limit
 
     def _arm(self) -> None:
         left = self.deadline - time.monotonic()
@@ -573,15 +587,19 @@ class DeadlineSocket(io.RawIOBase):
 
     def readinto(self, buffer) -> int:
         self._arm()
-        return self.sock.recv_into(buffer)
+        size = self.sock.recv_into(buffer)
+        self.left -= size
+        if self.left < 0:
+            raise http.client.HTTPException('The answer is larger than allowed.')
+        return size
 
     def makefile(self, mode: str) -> io.BufferedReader:
         # A second object, because http.client closes the connection before it reads the body.
-        return io.BufferedReader(DeadlineSocket(self.sock, self.deadline))
+        return io.BufferedReader(DeadlineSocket(self.sock, self.deadline, self.left))
 
 
 # Everything a request line may hold as it is; '%' stays, so an escaped link is not escaped twice.
-URL_SAFE = "%/:?#[]@!$&'()*+,;=~"
+URL_SAFE = "%/:?#[]@!$&'()*+,;=~\"<>^`{|}"
 
 
 def https_get(url: str, address: str, *, limit: int, accept: str = 'text/html,text/plain;q=0.9') -> dict:
@@ -597,12 +615,17 @@ def https_get(url: str, address: str, *, limit: int, accept: str = 'text/html,te
         sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parts.hostname)
         connection = http.client.HTTPSConnection(parts.hostname)
         connection.auto_open = 0  # Never reconnect by name, which would skip the checked address.
-        connection.sock = DeadlineSocket(sock, deadline)
+        connection.sock = DeadlineSocket(sock, deadline, limit + PAGE_OVERHEAD)
         connection.request('GET', quote((parts.path or '/') + ('?' + parts.query if parts.query else ''), safe=URL_SAFE),
                            headers={'User-Agent': 'Mozilla/5.0', 'Accept': accept, 'Accept-Encoding': 'identity',
                                     'Connection': 'close'})
-        response = connection.getresponse()
-        body = response.read(limit + 1) if response.status == 200 else b''
+        try:
+            response = connection.getresponse()
+            body = response.read(limit + 1) if response.status == 200 else b''
+        except OSError:
+            raise  # Some TLS errors are also ValueErrors.
+        except ValueError as exc:  # http.client reads some malformed sizes without checking them.
+            raise http.client.HTTPException('The answer is malformed.') from exc
         if response.status == 200 and response.length and len(body) <= limit:
             raise http.client.IncompleteRead(body, response.length)
         return {'status': response.status, 'body': body, 'location': response.getheader('Location'),
@@ -642,7 +665,7 @@ def decode_page(body: bytes, content_type: str, *, html: bool) -> str:
                 # Browsers read latin-1 as windows-1252, which has the curly quotes such pages really use.
                 latin = re.fullmatch(r'(?i)(?:iso-?8859-?1|latin-?1|us-ascii|ascii)', name.replace('_', '-'))
                 return body.decode('cp1252' if latin else name, 'replace')
-        except (LookupError, UnicodeError):
+        except (LookupError, ValueError):  # ValueError covers a name with a null byte, and a failed decode.
             pass
     return body.decode('utf-8', 'replace')
 
@@ -733,7 +756,8 @@ def tidy_text(text: str) -> str:
 
 def page_text(html: str) -> dict:
     """The title and readable text of an HTML page, with headings marked by # signs."""
-    parser, rest = PageParser(), html
+    # Python refuses to read a number this long, and no character has one.
+    parser, rest = PageParser(), re.sub(r'&#[0-9]{600,};?', '\ufffd', html)
     # A tag, comment or script that never ends makes the parser hold back all that follows it. Step past it and
     # go on. A few times is enough for a real page, and keeps a hostile one from being scanned over and over.
     for _ in range(10):
@@ -3253,8 +3277,11 @@ class PageAdapter:
         body = self._body(response)
         if body is None or media_type not in {'text/html', 'text/plain'}:
             return {'kind': 'page-not-readable'}
-        text = decode_page(body, content_type, html=media_type == 'text/html')
-        page = page_text(text) if media_type == 'text/html' else {'title': '', 'text': tidy_text(text)}
+        try:
+            text = decode_page(body, content_type, html=media_type == 'text/html')
+            page = page_text(text) if media_type == 'text/html' else {'title': '', 'text': tidy_text(text)}
+        except ValueError:
+            return {'kind': 'page-not-readable'}  # Markup the parser cannot take must not end the run.
         if len(page['text']) < PAGE_CHARACTERS:
             return {'kind': 'page-not-readable'}
         return self._store(sid, 'web', {'address': response['address'], **page},

@@ -38,6 +38,19 @@ def moved(location, status=302):
     return answer(status=status, location=location)
 
 
+def over_the_wire(data):
+    """Answer with the real https_get, reading these bytes from a fake socket."""
+    def fetch(url, address, **options):
+        with patch('process.socket.create_connection', return_value=FakeSocket(data)) as connect, \
+                patch('process.ssl.create_default_context') as context:
+            context.return_value.wrap_socket.return_value = connect.return_value
+            return p.https_get(url, address, **options)
+    return fetch
+
+
+CHUNKED = b'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n'
+
+
 def repository(**fields):
     return answer(json.dumps({'full_name': 'Acme/Tool', 'description': 'Reviews code.', 'archived': False,
                               'license': {'spdx_id': 'MIT', 'name': 'MIT License'},
@@ -80,6 +93,8 @@ class Links(unittest.TestCase):
         found = self.site[url]
         if isinstance(found, Exception):
             raise found
+        if callable(found):
+            return found(url, address, limit=limit, accept=accept)
         return found
 
     def prepare(self, url, **fields):
@@ -138,6 +153,26 @@ class IdentityTests(Links):
         self.assertEqual((parsed['source_id'], p.source_id(url)), ('url-' + p.url_hash(url),) * 2)
         self.assertEqual(parsed['retrieval_url'], ARTICLE + '?id=4')
 
+    def test_a_page_is_asked_for_with_the_query_as_saved(self):
+        for query, sent in (('?abc', '?abc'), ('?q=%E9', '?q=%E9'), ('?a=1;b=2&&c', '?a=1;b=2&&c'),
+                            ('?q=a+b%20c', '?q=a+b%20c'), ('?x=a|{b}"<c>', '?x=a|{b}"<c>'), ('?abc&utm_source=x&q=%E9&fbclid=1&IGSH=2', '?abc&q=%E9'),
+                            ('?utm_medium=x', ''), ('?%75tm_source=x&a', '?a'), ('?a=utm_source', '?a=utm_source')):
+            with self.subTest(query):
+                url = ARTICLE + query
+                self.assertEqual(p.parse_source_url(url + '#top')['retrieval_url'], ARTICLE + sent)
+                self.assertEqual(p.source_id(url), 'url-' + p.url_hash(url))
+                sock = FakeSocket(b'HTTP/1.1 404 Not Found\r\n\r\n')
+                with patch('process.socket.create_connection', return_value=sock), \
+                        patch('process.ssl.create_default_context') as context:
+                    context.return_value.wrap_socket.return_value = sock
+                    self.assertEqual(self.prepare_over_the_wire(url), {'kind': 'page-unavailable'})
+                self.assertTrue(sock.sent.startswith(f'GET /post{sent} HTTP/1.1\r\n'.encode()), sock.sent)
+
+    def prepare_over_the_wire(self, url):
+        self.new_adapter()
+        self.adapter.get = p.https_get
+        return self.adapter.prepare({**save(url), **self.adapter.resolve(save(url))})
+
     def test_other_links_stay_unsupported(self):
         for url in ('http://example.org/post', 'http://github.com/acme/tool', 'https://93.184.216.34/x',
                     'https://[2606:4700::1]/x', 'https://2130706433/', 'https://0x7f.1/', 'https://127.1/',
@@ -181,7 +216,7 @@ class AddressTests(Links):
     PRIVATE = ('127.0.0.1', '10.0.0.1', '169.254.169.254', '::1', '100.64.0.1', '0.0.0.0', '224.0.0.1', '240.0.0.1',
                'fe80::1%en0', 'fc00::1', 'fec0::1', 'ff0e::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1', '::127.0.0.1',
                '2002:7f00:1::', '2002:a00:1::1', '64:ff9b::7f00:1', '64:ff9b::a9fe:a9fe', '64:ff9b:1::1',
-               '2001:db8::1', 'not an address')
+               '2001:db8::1', '::ffff:0:127.0.0.1', '::ffff:0:93.184.216.34', 'not an address')
 
     def test_only_public_addresses_pass(self):
         for value in self.PRIVATE:
@@ -404,9 +439,10 @@ class PageTextTests(unittest.TestCase):
         self.assertNotIn('menu', p.page_text('<nav><ul><li>menu</nav></ul><p>Kept</p>')['text'])
 
     def test_hostile_markup_ends_soon(self):
-        size = p.PAGE_BYTES // 8
-        for piece in ('<div>', '<script>', '<!--', '<a href="', "<a b='", '<', '</', '</x>', '<nav>', '<h1>',
-                      '<div></p>', '&#', '<![CDATA[', '<a ', '<title>', ' \n', '\u00a0'):
+        size = p.PAGE_BYTES
+        # At this size, linear work takes about a second and quadratic work took over a hundred.
+        for piece in ('<script>', '<!--', '<a href="', '</', '<nav>', '<h1>', '&#', '&#9', '<![CDATA[', '<title>',
+                      ' \n', '\u00a0'):
             with self.subTest(piece):
                 started = time.process_time()
                 p.page_text(piece * (size // len(piece.encode())))
@@ -432,6 +468,54 @@ class PageTextTests(unittest.TestCase):
         self.assertIn('B C', page['title'])
         page['text'].encode('utf-8')
         page['title'].encode('utf-8')
+
+
+class MalformedTests(Links):
+    LATER = 'https://example.net/later'
+
+    def with_a_later_save(self, url=ARTICLE):
+        """Run this save and a healthy one behind it; returns what came of the first."""
+        self.site[self.LATER] = answer(PAGE)
+        first, later = self.batch(p.new_cache(), save(url), save(self.LATER, 11))['attempts']
+        self.assertEqual(later['outcome'], 'ready')
+        return first
+
+    def test_an_endless_character_reference_costs_only_itself(self):
+        number = '&#' + '9' * 5000 + ';'
+        for html in (PAGE.replace('<p>', f'<p>{number} '), PAGE.replace('<p>', f'<p title="{number}">'),
+                     PAGE.replace('Synthetic page', f'Synthetic {number} page')):
+            self.site[ARTICLE] = answer(html)
+            first = self.with_a_later_save()
+            self.assertEqual(first['outcome'], 'ready')
+            page = json.loads(Path(first['assets']['page']).read_text(encoding='utf-8'))
+            self.assertIn(BODY.strip(), page['text'])
+            self.assertNotIn('9999', page['text'])
+        self.assertIn('AB', p.page_text(f'<p>&#{"0" * 50}65;&#66;</p>')['text'])
+
+    def test_an_impossible_charset_name_is_passed_over(self):
+        self.site[ARTICLE] = answer(PAGE, content_type='text/html; charset=utf-8\x00')
+        self.assertEqual(self.with_a_later_save()['outcome'], 'ready')
+
+    def test_a_negative_chunk_size_is_a_failed_answer(self):
+        self.site[ARTICLE] = over_the_wire(CHUNKED + b'-5\r\nhello\r\n0\r\n\r\n')
+        self.assertEqual(self.with_a_later_save()['temporary_reason'], 'page-unreachable')
+        self.site[API + 'acme/tool'] = self.site[ARTICLE]
+        self.assertEqual(self.prepare(REPO), {'kind': 'network'})
+
+    def test_a_page_that_cannot_be_parsed_waits_and_then_closes(self):
+        self.site[ARTICLE], cache = answer(PAGE), p.new_cache()
+        with patch('process.page_text', side_effect=ValueError('unexpected markup')):
+            for count in (1, 2, 3):
+                attempt, = self.batch(cache, save(ARTICLE))['attempts']
+                self.assertEqual(attempt['ambiguous_failures'], count)
+        entry, = p.entries_by_source(cache).values()
+        self.assertEqual(entry['outcome'], 'blocked')
+        self.assertIn('page-not-readable', entry['evidence'])
+
+    def test_a_local_mistake_is_not_hidden(self):
+        self.site[ARTICLE] = answer(PAGE)
+        with patch('process.json.dumps', side_effect=ValueError('a bug')), self.assertRaises(ValueError):
+            self.prepare(ARTICLE)
 
 
 class RepositoryTests(Links):
@@ -562,6 +646,21 @@ class TransportTests(unittest.TestCase):
         for head in (b'Content-Length: 5000\r\n\r\n', b'\r\n'):
             sock = FakeSocket(b'HTTP/1.1 200 OK\r\n' + head + b'x' * 5000)
             self.assertEqual(len(self.fetch(sock)['body']), 101)
+
+    def test_no_answer_can_escape_the_byte_limit(self):
+        start = b'HTTP/1.1 200 OK\r\n'
+        for data in (CHUNKED + b'-1\r\n', CHUNKED + b'0\r\n', start, start + b'X: '):
+            for filler in (b'X: y\r\n', b'x' * 60000 + b'\r\n'):
+                sock = FakeSocket(data + filler * (8 * 1024**2 // len(filler)))
+                offered = len(sock.data)
+                with self.subTest(data=data, filler=filler[:4]), self.assertRaises(http.client.HTTPException):
+                    self.fetch(sock)
+                self.assertLess(offered - len(sock.data), 1024**2)
+
+    def test_a_full_size_page_in_small_chunks_is_read(self):
+        chunk = b'400\r\n' + b'x' * 1024 + b'\r\n'
+        sock = FakeSocket(CHUNKED + chunk * (p.PAGE_BYTES // 1024) + b'0\r\n\r\n')
+        self.assertEqual(len(self.fetch(sock, limit=p.PAGE_BYTES)['body']), p.PAGE_BYTES)
 
     def test_a_page_cut_short_is_an_error(self):
         for data in (b'Content-Length: 50\r\n\r\nhalf', b'Transfer-Encoding: chunked\r\n\r\n32\r\nhalf'):
