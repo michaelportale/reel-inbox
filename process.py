@@ -55,11 +55,14 @@ CHOICES = {
 DECISION_FIELDS = ('review', 'reference_only', 'acted_on', 'decision')
 DECISION_KEYS = {'choice', 'said', 'used_on'}
 # The two digest keys are leftovers that old bundles may still carry.
-BUNDLE_KEYS = {'notes', 'items', 'digest', 'digest_expected_sha256'}
-DECIDE_KEYS = {'decisions', 'items'}
+BUNDLE_KEYS = {'notes', 'items', 'trials', 'digest', 'digest_expected_sha256'}
+DECIDE_KEYS = {'decisions', 'items', 'trials'}
 ITEM_KEYS = {'name', 'link', 'job', 'finding', 'checked_on', 'source_id', 'decision'}
 NAME_LIMIT = 100
 KNOWN_LIMIT = 60
+# What opens a trial; a rerun is recognized by all of these being the same.
+TRIAL_FIELDS = ('question', 'job', 'items', 'limit_minutes', 'success', 'project', 'said')
+QUESTION_LIMIT, SUCCESS_LIMIT, RESULT_LIMIT = 200, 300, 500
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
 MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'unknown'}
 SLIDE_LIMIT = 20
@@ -254,12 +257,28 @@ def keep_stored(stored: dict | None, new: dict) -> dict:
     return stored if same else new
 
 
+def local_day(now: datetime) -> str:
+    """The owner's calendar date, which is the date kept on decisions and trials."""
+    from zoneinfo import ZoneInfo
+    return now.astimezone(ZoneInfo('America/New_York')).date().isoformat()
+
+
+def one_line(value: object, what: str, limit: int) -> str:
+    if not isinstance(value, str) or len(value.strip().splitlines()) != 1 or len(value.strip()) > limit:
+        raise InputError(f'{what} must be one line of 1 to {limit} characters.')
+    return ' '.join(value.split())
+
+
+def owners_words(value: object, what: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise InputError(f"{what} needs the owner's own words in said.")
+    return value.strip()
+
+
 def checked_decision(raw: dict, now: datetime) -> dict:
     """Turn a spoken choice into the record kept in the note."""
-    from zoneinfo import ZoneInfo
     check_choice(raw)
-    decision = {'choice': raw['choice'], 'said': raw['said'].strip(),
-                'decided_on': now.astimezone(ZoneInfo('America/New_York')).date().isoformat()}
+    decision = {'choice': raw['choice'], 'said': raw['said'].strip(), 'decided_on': local_day(now)}
     if raw.get('used_on') is not None:
         decision['used_on'] = real_day(raw['used_on'])
         if decision['used_on'] > decision['decided_on']:
@@ -1197,6 +1216,48 @@ def check_row(row: object) -> None:
         check_record(decision)
 
 
+def trial_fields(raw: dict) -> dict:
+    """Check the fields that open a trial, whether they come from a payload or the ledger."""
+    items, minutes = raw.get('items'), raw.get('limit_minutes')
+    if not (isinstance(items, list) and len(items) in (1, 2) and all(isinstance(key, str) for key in items)):
+        raise InputError('A trial needs one or two item keys in items.')
+    if len(set(items)) != len(items):
+        raise InputError('A head-to-head needs two different items.')
+    # bool is a subclass of int, so compare the type itself.
+    if type(minutes) is not int or not 5 <= minutes <= 240:
+        raise InputError('A trial limit_minutes must be a whole number from 5 to 240.')
+    project = one_line(raw.get('project'), 'A trial project', NAME_LIMIT)
+    if '/' in project or '\\' in project or project.startswith(('~', '.')):
+        raise InputError('A trial project is a name, never a path.')
+    return {'question': one_line(raw.get('question'), 'A trial question', QUESTION_LIMIT),
+            'job': one_line(raw.get('job'), 'A trial job', NAME_LIMIT), 'items': list(items),
+            'limit_minutes': minutes, 'success': one_line(raw.get('success'), 'A trial success test', SUCCESS_LIMIT),
+            'project': project, 'said': owners_words(raw.get('said'), 'A trial')}
+
+
+def closing_fields(raw: dict, items: list[str]) -> dict:
+    """Check how a trial of these items ended."""
+    state, winner = raw.get('state'), raw.get('winner')
+    if state not in ('done', 'dropped'):
+        raise InputError('A trial closes as done or dropped.')
+    if winner is not None and (state == 'dropped' or winner not in items):
+        raise InputError("A winner must be one of the trial's item keys, and a dropped trial has none.")
+    return {'state': state, 'result': one_line(raw.get('result'), 'A trial result', RESULT_LIMIT), 'winner': winner}
+
+
+def check_trial(trial: object, rows: dict) -> None:
+    if not isinstance(trial, dict):
+        raise ValueError('invalid trial')
+    fields = trial_fields(trial)
+    real_day(trial['opened_on'])
+    if any(key not in rows for key in fields['items']):
+        raise ValueError('trial of an unknown item')
+    if trial['state'] != 'open':
+        closing_fields({key: trial[key] for key in ('state', 'result', 'winner')}, fields['items'])
+        real_day(trial['closed_on'])
+        owners_words(trial['closed_said'], 'A closed trial')
+
+
 def load_ledger(path: Path) -> tuple[dict, str | None]:
     """Return the ledger and the text it was read from, which is None when there is no file yet."""
     unreadable = f'Ledger unreadable: {path}; preserve it and repair it, or wait for sync.'
@@ -1217,6 +1278,8 @@ def load_ledger(path: Path) -> tuple[dict, str | None]:
             raise ValueError('unknown ledger schema')
         for row in ledger['items'].values():
             check_row(row)
+        for trial in ledger['trials'].values():
+            check_trial(trial, ledger['items'])
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
         raise InputError(unreadable) from exc
     return ledger, text
@@ -1256,10 +1319,7 @@ def checked_item(raw: object, now: datetime) -> dict:
     check_keys(raw, ITEM_KEYS, 'item')
 
     def line(field):
-        value = raw.get(field)
-        if not isinstance(value, str) or len(value.strip().splitlines()) != 1 or len(value.strip()) > NAME_LIMIT:
-            raise InputError(f'An item {field} must be one line of 1 to {NAME_LIMIT} characters.')
-        return ' '.join(value.split())
+        return one_line(raw.get(field), f'An item {field}', NAME_LIMIT)
 
     item = {'name': line('name'), 'job': line('job'), 'link': raw.get('link'),
             'source_id': raw.get('source_id'), 'finding': raw.get('finding'),
@@ -1281,9 +1341,9 @@ def checked_item(raw: object, now: datetime) -> dict:
     return item
 
 
-def item_row(rows: dict, name: str, link: str | None, batch: list[dict]) -> str:
+def item_row(ledger: dict, name: str, link: str | None, batch: list[dict]) -> str:
     """Find the key of the row an item belongs to, which may be a new one."""
-    by_name = item_key(name, None)
+    rows, by_name = ledger['items'], item_key(name, None)
     if link:
         # One GitHub repository can hold several tools, and its address is cut to the repository.
         if link in rows and item_key(rows[link]['name'], None) != by_name:
@@ -1297,6 +1357,10 @@ def item_row(rows: dict, name: str, link: str | None, batch: list[dict]) -> str:
                 raise InputError(f'More than one link is called {name}, so the order would pick which one gets the '
                                  'row recorded by name. First record, on its own, the link that row means.')
             rows[link] = {**rows.pop(by_name), 'link': link}
+            for trial in ledger['trials'].values():
+                trial['items'] = [link if key == by_name else key for key in trial['items']]
+                if trial.get('winner') == by_name:
+                    trial['winner'] = link
         return link
     linked = [key for key, row in rows.items() if row['link'] and item_key(row['name'], None) == by_name]
     if len(linked) > 1:
@@ -1312,7 +1376,7 @@ def merge_items(ledger: dict, items: list[dict], now: datetime) -> dict:
     batch = [checked_item(raw, now) for raw in items]
     # Linked items go first, so a name-only one is matched against every row this batch knows about.
     for item in sorted(batch, key=lambda item: item['link'] is None):
-        key = item_row(rows, item['name'], item['link'], batch)
+        key = item_row(result, item['name'], item['link'], batch)
         row = rows.setdefault(key, {'name': item['name'], 'link': item['link'], 'job': item['job'],
                                     'finding': None, 'checked_on': None, 'sources': [],
                                     'decision': None, 'history': []})
@@ -1334,6 +1398,74 @@ def merge_items(ledger: dict, items: list[dict], now: datetime) -> dict:
     return result
 
 
+def find_trial(trials: dict, fields: dict) -> str | None:
+    """The id of a stored trial that was opened with exactly these fields."""
+    return next((trial_id for trial_id, trial in trials.items()
+                 if all(trial[key] == fields[key] for key in TRIAL_FIELDS)), None)
+
+
+def open_trial(ledger: dict, raw: dict, now: datetime) -> None:
+    check_keys(raw, {'action', *TRIAL_FIELDS}, 'trial')
+    fields, trials = trial_fields(raw), ledger['trials']
+    if find_trial(trials, fields):
+        return  # A rerun, perhaps after midnight or after the trial was closed.
+    for key in fields['items']:
+        if key not in ledger['items']:
+            raise InputError(f'No ledger item {key}; use the key that --known prints.')
+        if ledger['items'][key]['job'].casefold() != fields['job'].casefold():
+            raise InputError(f'{key} does the job "{ledger["items"][key]["job"]}", not "{fields["job"]}".')
+    slug = re.sub(r'[^\w+#]+', '-', fields['question'].casefold()).strip('-')
+    if not slug:
+        raise InputError('A trial question needs letters or numbers.')
+    day = local_day(now)
+    if (trial_id := f'{day}-{slug}') in trials:
+        raise InputError(f'{trial_id} is already recorded with different fields.')
+    trials[trial_id] = {**fields, 'state': 'open', 'opened_on': day}
+
+
+def close_trial(ledger: dict, raw: dict, now: datetime) -> None:
+    check_keys(raw, {'action', 'id', 'state', 'result', 'winner', 'said'}, 'trial')
+    trial_id = raw.get('id')
+    trial = ledger['trials'].get(trial_id) if isinstance(trial_id, str) else None
+    if trial is None:
+        raise InputError(f'No trial {trial_id}.')
+    closed = {**closing_fields(raw, trial['items']), 'closed_said': owners_words(raw.get('said'), 'Closing a trial')}
+    if trial['state'] == 'open':
+        trial.update(closed, closed_on=local_day(now))
+    elif any(trial[key] != value for key, value in closed.items()):
+        raise InputError(f'{trial_id} is already closed differently.')
+
+
+def apply_trials(ledger: dict, trials: list[dict], now: datetime) -> dict:
+    """Return the ledger with these trials opened or closed. The input is left alone."""
+    result = copy.deepcopy(ledger)
+    actions = {'open': open_trial, 'close': close_trial}
+    for raw in trials:
+        action = raw.get('action') if isinstance(raw, dict) else None
+        if action not in tuple(actions):
+            raise InputError('Each trial must be a mapping whose action is open or close.')
+        actions[action](result, raw, now)
+    return result
+
+
+def trial_brief(trial_id: str, ledger: dict) -> str:
+    """What the separate work is given: reviewed fields only, nothing quoted from a post or the owner."""
+    trial = ledger['trials'][trial_id]
+    tools = [ledger['items'][key] for key in trial['items']]
+    return '\n'.join([f'Question: {trial["question"]}', 'Tools:',
+                      *(f'- {row["name"]}: {row["link"]}' if row['link'] else f'- {row["name"]}' for row in tools),
+                      f'Time limit: {trial["limit_minutes"]} minutes', f'Success test: {trial["success"]}',
+                      'Ask before installing anything.'])
+
+
+def open_trials(ledger: dict, now: datetime) -> list[dict]:
+    from datetime import date
+    today = date.fromisoformat(local_day(now))
+    return [{'id': trial_id, 'question': trial['question'],
+             'days_open': (today - date.fromisoformat(trial['opened_on'])).days}
+            for trial_id, trial in ledger['trials'].items() if trial['state'] == 'open']
+
+
 def known_items(text: str, ledger: dict) -> list[dict]:
     """Rows this text mentions by link or whole name, decided ones first when there are too many."""
     rows = ledger['items'].values()
@@ -1346,7 +1478,8 @@ def known_items(text: str, ledger: dict) -> list[dict]:
         pattern = r'(?<![\w-])' + r'\s+'.join(map(re.escape, name.split())) + r'(?![\w-])'
         return len(name) >= 4 and re.search(pattern, words, re.IGNORECASE)
 
-    matches = [copy.deepcopy(row) for row in rows if row['link'] in references or named(row['name'])]
+    matches = [{'key': key, **copy.deepcopy(row)} for key, row in ledger['items'].items()
+               if row['link'] in references or named(row['name'])]
     if len(matches) > KNOWN_LIMIT:
         matches.sort(key=lambda row: row['decision'] is None)
     return matches[:KNOWN_LIMIT]
@@ -1357,8 +1490,9 @@ def shared_rows(text: str, ledger: dict) -> list[dict]:
     rows = known_items(text, ledger)
     # Asked for outright, a short name or a job matches even though post text would not be scanned for it.
     whole = ' '.join(text.split()).casefold()
-    rows += [row for row in ledger['items'].values()
-             if whole in (row['name'].casefold(), row['job'].casefold()) and row not in rows]
+    found = {row['key'] for row in rows}
+    rows += [{'key': key, **row} for key, row in ledger['items'].items()
+             if key not in found and whole in (row['name'].casefold(), row['job'].casefold())]
     shared = []
     for row in rows:
         row = {key: value for key, value in row.items() if key != 'history'}
@@ -2549,13 +2683,24 @@ def payload_items(payload: dict) -> list[dict]:
     return items
 
 
-def stage_items(vault: Path, items: list[dict], now: datetime, note_ids: set) -> Callable[[], None]:
-    """Check the ledger items before any write, and return the write to make once the notes are done."""
-    if not items:
-        return lambda: None
+def payload_trials(payload: dict) -> list[dict]:
+    trials = payload.get('trials', [])
+    if not isinstance(trials, list) or not all(isinstance(trial, dict) for trial in trials):
+        raise InputError('trials must be a list of mappings.')
+    return trials
+
+
+def stage_items(vault: Path, items: list[dict], trials: list[dict], now: datetime,
+                note_ids: set) -> tuple[Callable[[], None], dict]:
+    """Check the ledger items and trials before any write.
+
+    Returns the write to make once the notes are done, and what to report about it.
+    """
+    if not (items or trials):
+        return (lambda: None), {}
     path = vault / 'ledger.json'
     ledger, text = load_ledger(path)
-    merged = merge_items(ledger, items, now)
+    merged = apply_trials(merge_items(ledger, items, now), trials, now)
     ledger_text(merged)  # A ledger that could not be written must stop the run before any note is.
     for item in items:
         if item.get('source_id') is not None and item['source_id'] not in note_ids:
@@ -2565,7 +2710,14 @@ def stage_items(vault: Path, items: list[dict], now: datetime, note_ids: set) ->
         if merged != ledger:
             write_ledger(path, merged, text)
 
-    return commit
+    report = {'items_recorded': len(items)} if items else {}
+    if trials:
+        report['trials_recorded'] = len(trials)
+    opened = dict.fromkeys(find_trial(merged['trials'], trial_fields(raw))
+                           for raw in trials if raw['action'] == 'open')
+    if opened:
+        report['opened_trials'] = [{'id': trial_id, 'brief': trial_brief(trial_id, merged)} for trial_id in opened]
+    return commit, report
 
 
 def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, work: Path | None = None) -> dict:
@@ -2579,7 +2731,7 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, wor
     notes_dir = vault / 'notes'
     if (vault / 'inbox.md').exists():
         read_snapshot(vault / 'inbox.md')  # A sync failure must stop the publish before any note is written.
-    items = payload_items(bundle)
+    items, trials = payload_items(bundle), payload_trials(bundle)
     for item in items:
         required_source_id(item, 'item')
     decisions = {}
@@ -2639,25 +2791,25 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, wor
         elif not finished_write(before, text):
             raise conflict  # Anything but an interrupted run's own finished write stays a conflict.
     note_ids = seen | (read_notes(notes_dir).keys() if items else set())
-    commit_items = stage_items(vault, items, now, note_ids)
+    commit_ledger, report = stage_items(vault, items, trials, now, note_ids)
     for sid, (path, before, after) in writes.items():
         safe_write_note(path, after, before, decision=decisions.get(sid))
-    commit_items()
-    return {'notes_written': len(writes), **({'items_recorded': len(items)} if items else {})}
+    commit_ledger()
+    return {'notes_written': len(writes), **report}
 
 
 def record_decisions(payload: dict, vault: Path, now: datetime) -> dict:
-    """Record the owner's choices on published notes, leaving each body as it is, and on ledger items.
+    """Record the owner's choices on published notes, leaving each body as it is, and on ledger items and trials.
 
-    Every decision, item and note hash is checked before the first write.
+    Every decision, item, trial and note hash is checked before the first write.
     """
     if not isinstance(payload, dict):
-        raise InputError('Provide a nonempty list of decisions or items.')
+        raise InputError('Provide a nonempty list of decisions, items or trials.')
     check_keys(payload, DECIDE_KEYS, 'decide file')
-    entries, items = payload.get('decisions', []), payload_items(payload)
+    entries, items, trials = payload.get('decisions', []), payload_items(payload), payload_trials(payload)
     if (not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries)
-            or not (entries or items)):
-        raise InputError('Provide a nonempty list of decisions or items.')
+            or not (entries or items or trials)):
+        raise InputError('Provide a nonempty list of decisions, items or trials.')
     decisions = []
     for entry in entries:
         required_source_id(entry, 'decision')
@@ -2687,11 +2839,11 @@ def record_decisions(payload: dict, vault: Path, now: datetime) -> dict:
         text = note_document(metadata, document['body'])
         parse_note(text)
         writes.append((path, text, before, decision))
-    commit_items = stage_items(vault, items, now, set(documents))
+    commit_ledger, report = stage_items(vault, items, trials, now, set(documents))
     for path, text, before, decision in writes:
         safe_write_note(path, text, before, decision=decision)
-    commit_items()
-    return {'decisions_recorded': len(writes), **({'items_recorded': len(items)} if items else {})}
+    commit_ledger()
+    return {'decisions_recorded': len(writes), **report}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2842,6 +2994,8 @@ def main(argv: list[str] | None = None) -> int:
                 for attempt in batch['attempts']:
                     if attempt['source_id'] in unavailable:
                         attempt.pop('assets', None)
+            if ledger is not None:
+                batch['open_trials'] = open_trials(ledger, now)
             manifest = {**batch, 'mode': 'preview-no-retrieval' if args.preview else 'prepared-evidence', 'run_id': run_id,
                         'capture_format': 'ISO timestamp | original URL | optional context (legacy tabs accepted)',
                         'selected': selected,

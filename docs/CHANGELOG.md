@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-27 - Small trials
+- Why: some keeps are only settled by trying the tool, and two tools with one job are best compared on the same task.
+- Bundles and `--decide` files take `trials`: open one (one or two tools, 5 to 240 minutes, a success test and a project name) or close it with a result and an optional winner. Both need the owner's words.
+- The command prints a brief for each trial it opens. The tool starts and installs nothing, and closing a trial decides nothing about its tools.
+- The manifest lists `open_trials`. Rows from `known_items` and `--known` carry a `key`.
+- Checked with synthetic tests only. Not tried on the real vault.
+
 ## 2026-12-27 - One ledger of tools
 - Why: many posts are lists of tools, and the same tool turns up again and again. A decided tool should not be brought up twice.
 - `ledger.json` at the vault root holds one row per tool: link, job, finding, source posts, decision and earlier decisions. Bundles and `--decide` files add to it with `items`.

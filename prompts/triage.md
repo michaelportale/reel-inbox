@@ -78,6 +78,33 @@ Add `"items"` to the bundle, or to a `--decide` file, one for each tool:
 - When two tools share a name, give the link. The publisher refuses a name that matches more than one.
 - A link holds one tool name, and a GitHub link counts as its whole repository. For the same tool, use the recorded name; for a different tool in that repository, leave out the link.
 
+## Trials
+
+A trial is a small, time-boxed attempt at a real task with one tool, or with two that do the same job. It runs elsewhere, as separate work. The ledger records only that it was opened and how it ended.
+
+- Suggest a trial only when trying would settle something reading cannot.
+- When two items do the same job, suggest one head-to-head on the same real task, not two trials.
+- Open one only after the owner says yes. Then start its brief in the named project as separate work. Ask before installing anything.
+- Start each review by asking about open trials. The manifest's `open_trials` lists each with its `id`, `question` and `days_open`. Record what happened and what the owner decided. Silence leaves a trial open.
+
+Add `"trials"` to the bundle or a `--decide` file. They are applied after that file's `items`, so a trial may name a tool added beside it.
+
+```json
+{"trials": [{"action": "open", "question": "Which review tool finds the seeded bug?", "job": "code review", "items": ["https://github.com/acme/tool", "name:rival"], "limit_minutes": 30, "success": "Names the seeded bug.", "project": "sample-app", "said": "THE_OWNERS_WORDS"}]}
+```
+
+```json
+{"trials": [{"action": "close", "id": "2026-01-05-which-review-tool-finds-the-seeded-bug", "state": "done", "result": "Only one named the bug.", "winner": "name:rival", "said": "THE_OWNERS_WORDS"}]}
+```
+
+- `items` holds one or two ledger keys, never tool names. Take each `key` from `known_items` or `--known`. A tool new in this file has its link as its key, or `name:` and the name in lower case with hyphens when it has no link; if the publisher refuses it, record the item first and read its key.
+- `job` must match each item's job. `limit_minutes` is 5 to 240. `project` is the project's name, never a path.
+- `question`, `success` and `result` are one line each, written by you in your own words. Copy nothing from a post into them: `question` and `success` go into the brief.
+- `said` is the owner's own words, for opening and again for closing.
+- `state` is `done` or `dropped`. `winner` is one of the trial's keys or `null`, and a dropped trial has none.
+- The command prints each trial the file opens with its `id` and `brief`. Hand over the brief as printed. A rerun prints it again, so check `open_trials` before starting the work a second time.
+- Closing a trial decides nothing about its tools. Record a decision in `items` only when the owner states one.
+
 ## List and prompt posts
 
 These rules apply to slide posts and to reels. A post that is both a list and a set of prompts uses both.
@@ -128,7 +155,7 @@ Pass on anything in `messages`. If one says the slides folder cannot be read, `w
 
 The owner decides in chat. Never ask them to fill in a field or open a note to make a decision.
 
-1. The owner says "go through my new saves".
+1. The owner says "go through my new saves". Start by asking how each open trial in `open_trials` went; see Trials.
 2. Check the saves first, then give a short brief in four groups: **already decided**, **probably not for you**, **worth a look**, **worth trying**. A list post opens with its count, such as "8 of 10 already decided, 2 new", and shows only the new ones.
 3. The owner answers in plain words, such as "skip the first three, I'd use the second one, test those two against each other".
 4. Work out the choice for each. Ask one short question only when the words do not settle it.
@@ -156,7 +183,7 @@ To record a decision on a published note without changing its text, write a JSON
 {"decisions": [{"source_id": "instagram-EXAMPLE", "expected_sha256": "SHA256_OF_THE_CURRENT_NOTE", "choice": "decline", "said": "THE_OWNERS_WORDS"}]}
 ```
 
-The file may hold `decisions`, ledger `items`, or both. Every decision, item and hash is checked before anything is written. If a run stopped part way, run the same file or bundle again: it finishes the job. On a refusal, re-read the note and reconcile with the owner's latest edits.
+The file may hold `decisions`, ledger `items`, `trials`, or any mix. Every decision, item, trial and hash is checked before anything is written. If a run stopped part way, run the same file or bundle again: it finishes the job. On a refusal, re-read the note and reconcile with the owner's latest edits.
 
 ## Source note contract
 
