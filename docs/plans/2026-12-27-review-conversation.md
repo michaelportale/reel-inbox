@@ -216,7 +216,7 @@ def test_known_command_never_prints_the_owners_words(self):
   - `trial_brief(trial_id: str, ledger: dict) -> str`
 - Open: `{"action": "open", "question", "job", "items": [1 or 2 item keys], "limit_minutes": 5 to 240, "success", "project", "said"}`. The id is `YYYY-MM-DD-<slug of question>`. `project` is a name, never a path.
 - Close: `{"action": "close", "id", "state": "done" | "dropped", "result", "winner": item key | null, "said"}`
-- Both payload types accept `"trials"`. The manifest gains `open_trials`, each with `id`, `question`, `days_open`.
+- Both payload types accept `"trials"`. The manifest gains `open_trials`, each with `id`, `question`, `days_open`, `items` (`key` and `name`, in the trial's order).
 
 - [ ] **Step 1: Write failing tests:**
 

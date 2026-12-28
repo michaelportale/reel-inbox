@@ -85,7 +85,7 @@ A trial is a small, time-boxed attempt at a real task with one tool, or with two
 - Suggest a trial only when trying would settle something reading cannot.
 - When two items do the same job, suggest one head-to-head on the same real task, not two trials.
 - Open one only after the owner says yes. Then start its brief in the named project as separate work. Ask before installing anything.
-- Start each review by asking about open trials. The manifest's `open_trials` lists each with its `id`, `question` and `days_open`. Record what happened and what the owner decided. Silence leaves a trial open.
+- Start each review by asking about open trials. The manifest's `open_trials` lists each with its `id`, `question`, `days_open` and `items`, a `key` and `name` for each tool. Name the tools when you ask. Take `winner` from the `key` of the tool the owner picked; if their words do not settle which one, ask. Record what happened and what the owner decided. Silence leaves a trial open.
 
 Add `"trials"` to the bundle or a `--decide` file. They are applied after that file's `items`, so a trial may name a tool added beside it.
 

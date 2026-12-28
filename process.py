@@ -1462,7 +1462,9 @@ def open_trials(ledger: dict, now: datetime) -> list[dict]:
     from datetime import date
     today = date.fromisoformat(local_day(now))
     return [{'id': trial_id, 'question': trial['question'],
-             'days_open': (today - date.fromisoformat(trial['opened_on'])).days}
+             'days_open': (today - date.fromisoformat(trial['opened_on'])).days,
+             # The names let the agent ask about the tools; the keys are what a winner is given as.
+             'items': [{'key': key, 'name': ledger['items'][key]['name']} for key in trial['items']]}
             for trial_id, trial in ledger['trials'].items() if trial['state'] == 'open']
 
 

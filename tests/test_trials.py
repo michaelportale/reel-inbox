@@ -182,6 +182,15 @@ class TrialTests(unittest.TestCase):
         trial = self.trials()[TRIAL_ID]
         self.assertEqual((trial['items'], trial['winner']), ([REPO, RIVAL], REPO))
 
+    def test_open_trials_name_their_tools_after_a_name_only_row_gains_a_link(self):
+        self.decide({'items': [tool('Rival', RIVAL, source_id=None), tool(link=None, source_id=None)],
+                     'trials': [opening((RIVAL, 'name:acme-tool'))]})
+        self.decide({'items': [tool(source_id=None)]})
+        listed, = p.open_trials(p.read_ledger(self.ledger_path), NOW)
+        self.assertEqual(listed['items'], [{'key': RIVAL, 'name': 'Rival'}, {'key': REPO, 'name': 'Acme Tool'}])
+        self.decide({'trials': [closing(listed['id'], winner=listed['items'][1]['key'])]})
+        self.assertEqual(self.trials()[TRIAL_ID]['winner'], REPO)
+
     def test_a_damaged_trial_is_refused_and_left_alone(self):
         self.two_tools()
         self.decide({'trials': [opening()]})
@@ -240,7 +249,8 @@ class TrialTests(unittest.TestCase):
             self.assertEqual(p.main(['--work-dir', str(work)]), 0)
         manifest = json.loads(out.getvalue())
         self.assertEqual((manifest['pending_notes'], manifest['open_trials']),
-                         ([], [{'id': TRIAL_ID, 'question': 'Which finds more real bugs?', 'days_open': days}]))
+                         ([], [{'id': TRIAL_ID, 'question': 'Which finds more real bugs?', 'days_open': days,
+                                'items': [{'key': REPO, 'name': 'Acme Tool'}, {'key': RIVAL, 'name': 'Rival'}]}]))
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(p.main(['--preview', '--inbox', str(inbox), '--notes', str(self.notes),
                                      '--work-dir', str(work)]), 0)
