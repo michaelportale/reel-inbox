@@ -60,12 +60,17 @@ QUESTION_LIMIT, SUCCESS_LIMIT, RESULT_LIMIT = 200, 300, 500
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
 MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'unknown'}
 SLIDE_LIMIT = 20
-# Evidence frames: up to 24 from scene cuts and coverage points, and up to 24 more from the text scan.
-FRAME_LIMIT = 48
+# Evidence frames: visual_sample_times' 16 cuts and 8 coverage points, then what the text scan adds.
+BASE_FRAME_LIMIT = 16 + 8
+SCAN_FRAME_LIMIT = 24
+FRAME_LIMIT = BASE_FRAME_LIMIT + SCAN_FRAME_LIMIT
+# Unseen words that keep a frame with no neighbor to confirm it: a misread adds a few, never a whole card.
+CARD_WORDS = 20
 SCAN_LIMIT = 180
 # The closer text scan's own budget for extraction and reading, inside the source's deadline.
 SCAN_SECONDS = 60
 OCR_BATCH = 24
+SCAN_GAP = 'Closer text scan did not finish.'
 SLIDE_PAGE_BYTES = 5 * 1024**2
 SLIDE_BYTES = 20 * 1024**2
 SLIDE_POST_BYTES = 100 * 1024**2
@@ -1932,7 +1937,8 @@ def confident_words(item: dict) -> set[str]:
             for word in re.findall(r'[^\W\d_]{4,}', line['text'].lower())}
 
 
-def frames_worth_adding(base: list[set[str]], scan: list[set[str]], limit: int = 24) -> list[int]:
+def frames_worth_adding(base: list[set[str]], scan: list[set[str]],
+                        limit: int = SCAN_FRAME_LIMIT) -> list[int]:
     """Indexes of the scan frames that show the most text the other frames missed, in time order."""
     # A word counts only if the frame before or after also has it, which removes most misreads.
     confirmed = [words & set().union(*scan[max(i - 1, 0):i], *scan[i + 1:i + 2]) for i, words in enumerate(scan)]
@@ -1944,6 +1950,15 @@ def frames_worth_adding(base: list[set[str]], scan: list[set[str]], limit: int =
             break
         chosen.append(best)
         covered |= confirmed[best]
+    # A card on screen for about a second lands in one scan frame, so no neighbor confirms it.
+    # A chosen frame's whole text is in the evidence, confirmed or not.
+    seen = set().union(*base, *(scan[i] for i in chosen))
+    while scan and len(chosen) < limit:
+        best = max(range(len(scan)), key=lambda i: len(scan[i] - seen))
+        if len(scan[best] - seen) < CARD_WORDS:
+            break
+        chosen.append(best)
+        seen |= scan[best]
     return sorted(chosen)
 
 
@@ -2042,21 +2057,29 @@ def add_closer_frames(common: list[str], media: Path, directory: Path, duration:
             # The source's own deadline and disk limit still stop it; only the output cap is the scan's.
             if isinstance(exc, BudgetExceeded) and exc.kind != 'metadata-output-limit':
                 raise
-            gaps.append('Closer text scan did not finish.')
+            gaps.append(SCAN_GAP)
             return frames
         pairs = list(zip(frames, report['frames']))
         times = {frame['seconds'] for frame in frames}
-        for index in frames_worth_adding([confident_words(item) for item in report['frames']],
-                                         [confident_words(item) for item in items]):
-            frame = scanned[index]
-            if frame['seconds'] in times:
-                continue
-            times.add(frame['seconds'])
-            kept = directory / Path(frame['path']).name
-            if kept.is_symlink():
-                raise InputError('Unsafe frame destination.')
-            Path(frame['path']).replace(kept)
-            pairs.append(({**frame, 'path': str(kept)}, items[index]))
+        moved = []
+        try:
+            for index in frames_worth_adding([confident_words(item) for item in report['frames']],
+                                             [confident_words(item) for item in items]):
+                frame = scanned[index]
+                if frame['seconds'] in times:
+                    continue
+                times.add(frame['seconds'])
+                kept = directory / Path(frame['path']).name
+                if kept.is_symlink():
+                    raise InputError('Unsafe frame destination.')
+                Path(frame['path']).replace(kept)
+                moved.append(kept)
+                pairs.append(({**frame, 'path': str(kept)}, items[index]))
+        except OSError:
+            for path in moved:
+                path.unlink(missing_ok=True)
+            gaps.append(SCAN_GAP)
+            return frames
         pairs.sort(key=lambda pair: pair[0]['seconds'])
         report['frames'] = [item for _, item in pairs]
         return [frame for frame, _ in pairs]
@@ -2086,8 +2109,9 @@ def scan_video(common: list[str], media: Path, folder: Path, duration: float, de
                     str(folder / 'visual-scan-%03d.jpg')]
     stamps = [float(value) for value in SHOWINFO_PTS.findall(bounded_run(cmd, **options(cmd)).stderr)]
     images = sorted(folder.glob('visual-scan-*.jpg'))
-    if len(images) > len(stamps) or not all(math.isfinite(second) and second >= 0 for second in stamps):
-        raise ValueError('unverified scan times')
+    if (not images or len(images) > len(stamps)
+            or not all(math.isfinite(second) and second >= 0 for second in stamps)):
+        raise ValueError('no scan images or unverified scan times')
     frames = [{'seconds': second, 'path': str(image)} for second, image in zip(stamps, images)]
     items = []
     for start in range(0, len(frames), OCR_BATCH):

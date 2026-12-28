@@ -297,7 +297,7 @@ def test_drop_closes_a_waiting_save_and_reopen_restores_it(self):
 - Produces:
   - `scan_times(duration: float) -> list[float]`: one per second, at most 180, spread evenly over longer videos
   - `frames_worth_adding(base: list[set[str]], scan: list[set[str]], limit: int = 24) -> list[int]`: indexes of scan frames to keep, in time order
-- Words are lowercase, four or more letters, with OCR confidence of at least 0.5. A word counts only if it appears in two neighboring scan frames, which removes most misreads. Repeatedly take the frame with the most words not yet covered, and stop when the best adds fewer than 4.
+- Words are lowercase, four or more letters, with OCR confidence of at least 0.5. A word counts only if it appears in two neighboring scan frames, which removes most misreads. Repeatedly take the frame with the most words not yet covered, and stop when the best adds fewer than 4. Then a second pass, for cards that land in one scan frame only: repeatedly take the frame with the most of its own words (no neighbor rule) not in the normal frames or any chosen frame, and stop when the best has fewer than 20. The limit of 24 covers both passes.
 - Evidence holds at most 48 frames. Old evidence with 24 or fewer still verifies.
 - A repo or link read from only one frame, and absent from caption and transcript, gets `"seen_once": true`.
 

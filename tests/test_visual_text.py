@@ -16,11 +16,18 @@ def install_stub_vision(work):
     helper.touch(mode=0o700)
 
 
+def write_scan_image(cmd):
+    """The closer text scan's pass, reduced to one image."""
+    Path(cmd[-1] % 1).write_bytes(b'fixture scan frame')
+    return subprocess.CompletedProcess(cmd, 0, '', '[Parsed_showinfo_2 @ 0xb] n: 0 pts: 0 pts_time:0 fmt:rgb')
+
+
 def fixture_visual_command(cmd):
     if cmd[0] == 'ffmpeg':
-        # The scene pass writes nothing, and the closer text scan finds nothing to add here.
-        if cmd[-1] == '-' or '%' in cmd[-1]:
+        if cmd[-1] == '-':
             return subprocess.CompletedProcess(cmd, 0, '', '')
+        if '%' in cmd[-1]:
+            return write_scan_image(cmd)
         Path(cmd[-1]).write_bytes(b'fixture frame')
         second = cmd[cmd.index('-ss') + 1]
         return subprocess.CompletedProcess(cmd, 0, '', f'[Parsed_showinfo_1 @ 0xa] n: 0 pts: 0 pts_time:{second} fmt:rgb')
@@ -44,8 +51,10 @@ class VisualTextTests(unittest.TestCase):
 
     def fake_worker(self, cmd, **kwargs):
         self.calls.append((cmd, kwargs))
-        if cmd[-1] == '-' or '%' in cmd[-1]:
+        if cmd[-1] == '-':
             return subprocess.CompletedProcess(cmd, 0, '', '')
+        if '%' in cmd[-1]:
+            return write_scan_image(cmd)
         if cmd[0] == 'ffmpeg':
             # The first decoded frame follows the requested seek on a VFR source.
             actual = float(cmd[cmd.index('-ss') + 1]) + 0.033
@@ -278,6 +287,10 @@ def cards(count, per_card=2, words=5):
             for card in range(count) for _ in range(per_card)]
 
 
+def words(prefix, count):
+    return {f'{prefix}{n}' for n in range(count)}
+
+
 class ScanSelectionTests(unittest.TestCase):
     def test_scan_times_are_one_per_second_and_capped(self):
         self.assertEqual(len(p.scan_times(30.0)), 30)
@@ -310,6 +323,30 @@ class ScanSelectionTests(unittest.TestCase):
         self.assertEqual(p.frames_worth_adding([], [few, few]), [])
         small, large = {'aaaa', 'bbbb', 'cccc', 'dddd'}, {f'word{c * 3}' for c in 'efghij'}
         self.assertEqual(p.frames_worth_adding([], [small, small, large, large], limit=1), [2])
+
+    def test_a_whole_card_seen_in_one_frame_is_added(self):
+        self.assertEqual(p.frames_worth_adding([], [set(), words('card', 20), set()]), [1])
+        self.assertEqual(p.frames_worth_adding([], [set(), words('card', 19), set()]), [])
+        self.assertEqual(p.frames_worth_adding([words('card', 1)], [words('card', 20)]), [])
+
+    def test_a_chosen_frame_covers_all_its_own_words(self):
+        shared, extra = words('same', 4), words('once', 20)
+        # The first frame is chosen for the words its neighbor confirms, and holds the whole card too.
+        self.assertEqual(p.frames_worth_adding([], [shared | extra, shared, set(), extra]), [0])
+
+    def test_the_second_pass_does_not_change_what_the_first_picks(self):
+        card, other = words('card', 4), words('other', 4)
+        # Frame 0 also shows frame 2's words once, which must not stop the first pass picking frame 2.
+        self.assertEqual(p.frames_worth_adding([], [card | other, card, other, other]), [0, 2])
+
+    def test_the_limit_holds_across_both_passes(self):
+        confirmed = [words(f'pair{n}x', 5) for n in range(20) for _ in range(2)]
+        single = [words(f'lone{n}x', 20) for n in range(10)]
+        scan = confirmed + [frame for card in single for frame in (card, set())]
+        chosen = p.frames_worth_adding([], scan)
+        self.assertEqual(len(chosen), 24)
+        self.assertEqual(chosen, sorted(chosen))
+        self.assertEqual(sum(index < 40 for index in chosen), 20)
 
     def test_only_confident_words_of_four_or_more_letters_count(self):
         item = {'lines': [{'text': 'The Alpha-Relay: 2026 ok https', 'confidence': 0.5},
@@ -434,6 +471,28 @@ class CloserScanTests(unittest.TestCase):
             with self.subTest(failure=failure):
                 self.scan_failure = failure
                 self.assert_normal_only(*self.prepare())
+
+    def test_scan_with_no_images_counts_as_failed(self):
+        self.scan = []
+        self.assert_normal_only(*self.prepare())
+
+    def test_failed_move_of_chosen_frames_keeps_the_normal_ones(self):
+        replace = Path.replace
+        moved = []
+
+        def second_move_fails(path, target):
+            if path.name.startswith('visual-scan'):
+                moved.append(path)
+                if len(moved) == 2:
+                    raise OSError('cannot move')
+            return replace(path, target)
+
+        with patch.object(Path, 'replace', second_move_fails):
+            result = self.prepare()
+        self.assertEqual(len(moved), 2)
+        self.assert_normal_only(*result)
+        self.assertEqual([row['image'] for row in result[2]['frames']],
+                         [Path(f['path']).name for f in result[0]])
 
     def test_failed_scan_reading_keeps_normal_frames_and_says_so(self):
         def nonzero(cmd):
