@@ -45,7 +45,7 @@ An example of the result, produced by the real publisher from a synthetic fixtur
 
 The vault holds notes I edit by hand, and the input is untrusted video content, so the publisher is deliberately strict.
 
-- **SHA-256 write gate.** To change a note, the bundle must carry the SHA-256 of the note's exact current text. If the file changed since the agent read it, or was never read, the publisher refuses and leaves it intact. A new note is created with an exclusive open, so an existing file is never overwritten.
+- **SHA-256 write gate.** To change a note, the bundle must carry the SHA-256 of the note's exact current text. If the file changed since the agent read it, or was never read, the publisher refuses and leaves it intact. A new note is written under a temporary name and gets its real name only when it is whole and that name is free, so an existing file is never overwritten.
 - **Decisions are spoken, not typed.** I answer a short brief in chat, and the publisher writes the choice into the note with my words. `review`, `acted_on`, `reference_only` and `decision` change on an existing note only that way.
 - **One row per tool.** The same tool turns up in several posts, so `ledger.json` keeps one row for it with the decision, and a decided tool is not brought up again.
 - **Small trials.** When reading cannot settle it, one tool, or two that do the same job, gets a time-boxed trial on a real task. The script records the trial and prints its brief; it never runs or installs anything.

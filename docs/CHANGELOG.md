@@ -27,9 +27,9 @@
 - `ledger.json` at the vault root holds one row per tool: link, job, finding, source posts, decision and earlier decisions. Bundles and `--decide` files add to it with `items`.
 - Each pending entry in the manifest lists `known_items`. `process.py --known TEXT` prints matching rows without the owner's words.
 - Running the same bundle or `--decide` file again now finishes an interrupted write instead of reporting a conflict.
-- Misspelled decision, item or top-level payload fields and a missing `source_id` are refused with a clear message.
+- Misspelled note, decision, item or top-level payload fields and a missing `source_id` are refused with a clear message.
 - A ledger that iCloud has not downloaded yet is reported, not treated as empty.
-- An item that would give one tool another tool's decision (same repository link, or one name-only row and several links) is refused, as is text the ledger cannot store. `--decide` no longer indexes prior notes.
+- An item that would give one tool another tool's decision (same repository link, or one name-only row and several links) is refused, as is text the ledger cannot store.
 - Checked with synthetic tests only. Not tried on the real vault. Starting rows from earlier decisions are not filled in yet.
 
 ## 2026-12-27 - Weekly digest retired
@@ -43,7 +43,9 @@
 - Why: recording a choice meant opening a note and filling in fields. The owner now says it in chat and the publisher writes it down.
 - A bundle note can carry a `decision`, and `process.py --decide FILE` records one on a published note without changing its text. Each keeps the owner's words and the date.
 - Choices are `decline`, `later`, `reference`, `trial` and `adopt`. They set `review` and `reference_only`; `used_on` sets `acted_on`.
+- `--decide` does not index earlier notes. `--publish` reports `decisions_recorded` too.
 - Without a decision, a publish still cannot change those fields. Saves the owner did not mention stay undecided.
+- A new note gets its name only once it is fully written, and text a note cannot store is refused before any write. An unreadable note is named in the error.
 - The end of the frontmatter is now a line that is exactly `---`, so quoted words containing dashes cannot cut it short.
 - Checked with synthetic tests only. Not tried on the real vault.
 

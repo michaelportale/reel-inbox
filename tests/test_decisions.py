@@ -2,8 +2,10 @@
 import contextlib
 import copy
 from datetime import datetime, timedelta
+import errno
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -46,6 +48,23 @@ class DecisionTests(unittest.TestCase):
 
     def publish_items(self, *items, now=NOW):
         p.publish_bundle({'notes': list(items)}, self.vault, self.cache, now)
+
+    def publish_command(self, bundle):
+        """Run --publish on this JSON value; returns the exit code, the output and the errors."""
+        work, model = self.root / 'work', self.root / 'model'
+        for folder in (work, model):
+            folder.mkdir(exist_ok=True)
+        (model / 'config.json').write_text('{}')
+        (model / 'weights.npz').touch()
+        (work / 'config.json').write_text(json.dumps({'vault': str(self.vault), 'model': str(model)}))
+        (self.vault / 'inbox.md').write_text(p.HEADER + '\n', encoding='utf-8')
+        p.write_cache(work / 'url-cache.json', self.cache)
+        request = work / 'bundle.json'
+        request.write_text(json.dumps(bundle))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = p.main(['--publish', str(request), '--work-dir', str(work)])
+        return code, out.getvalue(), err.getvalue()
 
     def meta(self, sid=SID):
         return p.parse_note(self.path(sid).read_text(encoding='utf-8'))['metadata']
@@ -159,6 +178,81 @@ class DecisionTests(unittest.TestCase):
             self.publish_items(self.item(decision={'choice': 'adopt', 'said': 'yes'}),
                                self.item(OTHER, decision={'choice': 'adopt'}))
         self.assertEqual(list(self.notes.glob('*.md')), [])
+
+    def test_unknown_note_fields_are_refused_before_any_write(self):
+        spoken = {'choice': 'adopt', 'said': 'my words'}
+        for extra in (spoken, {'decison': spoken}, {'status': 'ready'}):
+            with self.assertRaisesRegex(p.InputError, 'Unknown note fields: ' + min(extra), msg=extra):
+                self.publish_items(self.item(), {**self.item(OTHER), **extra})
+            self.assertEqual(list(self.notes.iterdir()), [])
+        self.publish_items({**self.item(decision=spoken), 'human_notes': 'Mine.'})
+        self.assertIn('Mine.', self.path().read_text(encoding='utf-8'))
+
+    def test_publish_command_reports_the_decisions_it_recorded(self):
+        bundle = {'notes': [self.item(decision={'choice': 'adopt', 'said': 'my words'}), self.item(OTHER)]}
+        for written, decided in ((2, 1), (0, 0)):  # The second time is a rerun, which writes nothing.
+            code, out, err = self.publish_command(bundle)
+            self.assertEqual((code, err), (0, ''))
+            result = json.loads(out)
+            self.assertEqual((result['notes_written'], result['decisions_recorded']), (written, decided))
+
+    def test_a_bundle_that_is_not_a_mapping_is_refused(self):
+        for bundle in ([], [self.item()], 'x', None):
+            code, out, err = self.publish_command(bundle)
+            self.assertEqual((code, out, err), (2, '', 'Each bundle must be a mapping.\n'), repr(bundle))
+
+    def test_text_a_note_cannot_store_is_refused_before_any_write(self):
+        code, _, err = self.publish_command({'notes': [self.item(), {**self.item(OTHER), 'claim': 'cut \ud83d off'}]})
+        self.assertEqual(code, 2)
+        self.assertIn(OTHER, err)
+        self.assertEqual(list(self.notes.iterdir()), [])
+        with self.assertRaises(p.InputError):
+            p.safe_write_note(self.path(), (Path(p.__file__).parent / 'examples' / 'example-note.md').read_text(
+                encoding='utf-8') + '\ud83d', None)
+        self.assertEqual(list(self.notes.iterdir()), [])
+
+    def test_a_new_note_appears_only_when_it_is_whole(self):
+        with mock.patch('process.os.fsync', side_effect=OSError('disk full')), self.assertRaises(OSError):
+            self.publish()
+        self.assertEqual(list(self.notes.iterdir()), [])
+        link = os.link
+
+        def checked(source, target):
+            self.assertEqual(list(self.notes.glob('*.md')), [])
+            self.assertIn('## Human notes', Path(source).read_text(encoding='utf-8'))
+            link(source, target)
+
+        with mock.patch('process.os.link', side_effect=checked) as linked:
+            self.publish()
+        self.assertEqual(linked.call_count, 1)
+        self.assertEqual(list(self.notes.iterdir()), [self.path()])
+
+    def test_a_note_that_appears_meanwhile_is_not_overwritten(self):
+        link = os.link
+        for unsupported in (False, True):
+
+            def appear(source, target):
+                Path(target).write_text('someone else')
+                if unsupported:
+                    raise OSError(errno.ENOTSUP, 'no hard links')
+                link(source, target)
+
+            with mock.patch('process.os.link', side_effect=appear), self.assertRaises(p.ConflictError):
+                self.publish()
+            self.assertEqual([path.read_text() for path in self.notes.iterdir()], ['someone else'])
+            self.path().unlink()
+
+    def test_a_vault_without_hard_links_still_gets_its_note(self):
+        with mock.patch('process.os.link', side_effect=OSError(errno.ENOTSUP, 'no hard links')):
+            self.publish()
+        self.assertEqual(list(self.notes.iterdir()), [self.path()])
+
+    def test_an_unreadable_note_is_named(self):
+        self.publish()
+        for text in ('', 'not a note', '---\nsaved_at: 2026-13-45\n---\n'):
+            self.path().write_text(text)
+            with self.assertRaisesRegex(p.InputError, f'{SID}.md', msg=text):
+                p.read_note(self.path())
 
     def test_used_on_sets_acted_on(self):
         meta = self.publish(decision={'choice': 'adopt', 'said': 'used it Monday', 'used_on': '2026-01-04'})

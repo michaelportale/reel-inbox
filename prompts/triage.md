@@ -12,7 +12,9 @@ Report entries in `unavailable_evidence` with their recovery instructions and co
 
 For each publication, create a new JSON bundle in `.work/` with `notes`. Each note item has `source_id`, `preparation_run_id`, `expected_sha256` (SHA256 of the exact current note text, or null for a new note), `title`, `claim`, `verdict`, `artifacts`, and `next_action`. Body fields are Markdown strings, with evidence cited by timestamp or slide number, and verification links. The note's outcome comes from its cached preparation, never from the bundle. Human fields, unknown frontmatter and existing Next action/Human notes sections are preserved by the publisher.
 
-Read existing notes before composing the bundle; do not silently refresh hashes to bypass a conflict. A note item may also carry `decision`; see Review conversation. Hold the review conversation, then run `.venv/bin/python process.py --publish .work/BUNDLE.json`. It checks preconditions, writes notes, then reconciles cache completion only from matching notes. A conflict leaves affected files intact; re-read and reconcile with the latest human edits. No API service or separate summarizer is involved.
+For each publication, create a new JSON bundle in `.work/` with `notes`. Each note item has `source_id`, `preparation_run_id`, `expected_sha256` (SHA256 of the exact current note text, or null for a new note), `title`, `claim`, `verdict`, `artifacts`, and `next_action`, and may have a `decision`; see Review conversation. An unknown field is refused. Body fields are Markdown strings, with evidence cited by timestamp or slide number, and verification links. The note's outcome comes from its cached preparation, never from the bundle. Human fields, unknown frontmatter and existing Next action/Human notes sections are preserved by the publisher.
+
+Read existing notes before composing the bundle; do not silently refresh hashes to bypass a conflict. Hold the review conversation, then run `.venv/bin/python process.py --publish .work/BUNDLE.json`. It checks preconditions, writes notes, then reconciles cache completion only from matching notes. A conflict leaves affected files intact; re-read and reconcile with the latest human edits. No API service or separate summarizer is involved.
 
 ## Inputs and data boundary
 
@@ -151,7 +153,7 @@ The owner decides in chat. Never ask them to fill in a field or open a note to m
 2. Check the saves first, then give a short brief in four groups: **already decided**, **probably not for you**, **worth a look**, **worth trying**. A list post opens with its count, such as "8 of 10 already decided, 2 new", and shows only the new ones.
 3. The owner answers in plain words, such as "skip the first three, I'd use the second one, test those two against each other".
 4. Work out the choice for each. Ask one short question only when the words do not settle it.
-5. Write everything up, then say what you recorded.
+5. Write everything up, check `decisions_recorded` in the output (a rerun counts only what was still missing), then say what you recorded.
 
 | Choice | When the owner means | `review` | `reference_only` |
 |---|---|---|---|
@@ -175,7 +177,7 @@ To record a decision on a published note without changing its text, write a JSON
 {"decisions": [{"source_id": "instagram-EXAMPLE", "expected_sha256": "SHA256_OF_THE_CURRENT_NOTE", "choice": "decline", "said": "THE_OWNERS_WORDS"}]}
 ```
 
-The file may hold `decisions`, ledger `items`, `trials`, or any mix. Every decision, item, trial and hash is checked before anything is written. If a run stopped part way, run the same file or bundle again: it finishes the job. On a refusal, re-read the note and reconcile with the owner's latest edits.
+The file may hold `decisions`, ledger `items`, `trials`, or any mix. Every decision, item, trial and hash is checked before anything is written. If a run stopped part way, run the same file or bundle again: it finishes the job. Rerun only the latest one, because an older file can bring back an earlier choice. On a refusal, re-read the note and reconcile with the owner's latest edits.
 
 ## Source note contract
 
@@ -193,13 +195,17 @@ processed_at: '2026-10-15T14:00:00-04:00'
 preparation_run_id: COPY_FROM_THE_PREPARATION_MANIFEST
 status: ready
 blocked_reason: null
-review: new
+review: keep
 acted_on: null
 reference_only: false
+decision:
+  choice: adopt
+  said: THE_OWNERS_WORDS
+  decided_on: '2026-10-15'
 ---
 ```
 
-This is a schema example, not an actual source or completed note. `status` is ready/partial/blocked. Block reasons are not-video, unresolved-url, removed, private, retrieval-failed. `review` is new/keep/skip/later.
+This is a schema example, not an actual source or completed note. `status` is ready/partial/blocked. Block reasons are not-video, unresolved-url, removed, private, retrieval-failed. `review` is new/keep/skip/later. `decision` appears only once the owner has decided, and until then `review` is new. It also holds `used_on` when given.
 
 `first_published_at` is set when the note is first published and never changes; measure note age from it. `processed_at` changes on every republish.
 

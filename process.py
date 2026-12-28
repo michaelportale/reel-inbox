@@ -10,6 +10,7 @@ import argparse
 import copy
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
+import errno
 import hashlib
 import json
 import math
@@ -48,6 +49,8 @@ CHOICES = {
 # Only a decision in the owner's own words may change these on an existing note.
 DECISION_FIELDS = ('review', 'reference_only', 'acted_on', 'decision')
 DECISION_KEYS = {'choice', 'said', 'used_on'}
+NOTE_KEYS = {'source_id', 'preparation_run_id', 'expected_sha256', 'title', 'claim', 'verdict', 'artifacts',
+             'next_action', 'human_notes', 'decision'}
 # The two digest keys are leftovers that old bundles may still carry.
 BUNDLE_KEYS = {'notes', 'items', 'trials', 'digest', 'digest_expected_sha256'}
 DECIDE_KEYS = {'decisions', 'items', 'trials'}
@@ -1081,6 +1084,8 @@ def read_note(path: Path) -> dict:
         return parse_note(path.read_text(encoding='utf-8'))
     except (OSError, UnicodeError) as exc:
         raise InputError(f'Note unavailable: {path.name}; wait for sync.') from exc
+    except ValueError as exc:  # InputError, or a date that YAML itself cannot build.
+        raise InputError(f'{path.name}: {exc}') from exc
 
 
 # Keep raw notes and full token sets in memory; only short excerpts from matches
@@ -1458,13 +1463,17 @@ def read_ledger(path: Path) -> dict:
     return load_ledger(path)[0]
 
 
-def ledger_text(ledger: dict) -> str:
-    text = json.dumps(ledger, indent=2, ensure_ascii=False) + '\n'
+def storable(text: str, what: str) -> str:
+    """Refuse text that would fail part way through writing it."""
     try:
         text.encode('utf-8')
     except UnicodeError as exc:
-        raise InputError('The ledger cannot store this text; remove the broken characters from the item.') from exc
+        raise InputError(f'{what} cannot store this text; remove the broken characters.') from exc
     return text
+
+
+def ledger_text(ledger: dict) -> str:
+    return storable(json.dumps(ledger, indent=2, ensure_ascii=False) + '\n', 'The ledger')
 
 
 def write_ledger(path: Path, ledger: dict, expected_text: str | None) -> None:
@@ -1751,7 +1760,7 @@ def safe_write_note(path: Path, text: str, expected_text: str | None, *, decisio
     Existing human-owned data is immutable through this agent write helper,
     apart from what a decision from the owner sets.
     """
-    proposed = parse_note(text)
+    proposed = parse_note(storable(text, path.name))
     if expected_text is not None:
         previous = parse_note(expected_text)
         old, new = previous['metadata'], proposed['metadata']
@@ -1774,11 +1783,7 @@ def safe_write_note(path: Path, text: str, expected_text: str | None, *, decisio
             raise ConflictError('Note changed during preparation; left intact.')
         atomic_write(path, text)
     else:
-        try:
-            with path.open('x', encoding='utf-8') as handle:
-                handle.write(text)
-        except FileExistsError as exc:
-            raise ConflictError('Note already exists; re-read it instead of overwriting.') from exc
+        create_note(path, text)
 
 
 def valid_week(value: str) -> bool:
@@ -1838,15 +1843,45 @@ def summarize(captures: list[dict], cache: dict) -> dict:
             'media_kind_conflicts': sum(bool(e.get('media_kind_conflicts')) for e in sources.values())}
 
 
-def atomic_write(path: Path, text: str) -> None:
-    import os
+def write_new(path: Path, text: str) -> None:
+    """Write a file that must not exist yet, and leave nothing behind if that fails."""
+    with path.open('x', encoding='utf-8') as handle:
+        try:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+
+
+def part_path(path: Path) -> Path:
+    """A temporary name beside the file, whose ending keeps it out of notes/*.md."""
     from uuid import uuid4
-    temporary = path.with_name(path.name + '.' + uuid4().hex + '.part')
-    with temporary.open('x', encoding='utf-8') as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
+    return path.with_name(path.name + '.' + uuid4().hex + '.part')
+
+
+def atomic_write(path: Path, text: str) -> None:
+    temporary = part_path(path)
+    write_new(temporary, text)
     temporary.replace(path)
+
+
+def create_note(path: Path, text: str) -> None:
+    """Give a new note its name only once it is whole, and never replace a file that has the name."""
+    temporary = part_path(path)
+    try:
+        write_new(temporary, text)
+        try:
+            os.link(temporary, path)
+        except OSError as exc:
+            if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM}:
+                raise
+            write_new(path, text)  # This disk has no hard links, so only a kill part way can cut the note short.
+    except FileExistsError as exc:
+        raise ConflictError('Note already exists; re-read it instead of overwriting.') from exc
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def write_cache(path: Path, cache: dict) -> None:
@@ -2967,7 +3002,8 @@ def checked_existing(path: Path, expected: str | None) -> str | None:
 
 def note_document(metadata: dict, body: str) -> str:
     import yaml
-    return '---\n' + yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True) + '---\n' + body
+    text = '---\n' + yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True) + '---\n' + body
+    return storable(text, f'The note for {metadata["source_id"]}')
 
 
 def render_note(metadata: dict, title: str, sections: dict, previous: str | None = None) -> str:
@@ -3064,6 +3100,7 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, wor
     decisions = {}
     for item in bundle.get('notes', []):
         sid = required_source_id(item, 'note')
+        check_keys(item, NOTE_KEYS, 'note')
         if item.get('decision') is not None:
             if isinstance(item['decision'], dict):
                 check_keys(item['decision'], DECISION_KEYS, 'decision')
@@ -3122,7 +3159,7 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, wor
     for sid, (path, before, after) in writes.items():
         safe_write_note(path, after, before, decision=decisions.get(sid))
     commit_ledger()
-    return {'notes_written': len(writes), **report}
+    return {'notes_written': len(writes), 'decisions_recorded': len(writes.keys() & decisions.keys()), **report}
 
 
 def record_decisions(payload: dict, vault: Path, now: datetime) -> dict:
@@ -3273,6 +3310,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.publish:
                 bundle = json.loads(args.publish.read_text())
+                check_keys(bundle, BUNDLE_KEYS, 'bundle')
                 entries = entries_by_source(state)
                 queued = {capture_source_id(capture, state) for capture in captures}
                 for item in bundle.get('notes', []):

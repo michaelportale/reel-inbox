@@ -89,7 +89,7 @@ class LedgerTests(unittest.TestCase):
     def test_same_repo_from_two_posts_is_one_row_with_two_sources(self):
         result = self.publish(tool(), tool(link=REPO + '.git', source_id=OTHER, finding='Works.',
                                             checked_on='2026-01-05'))
-        self.assertEqual(result, {'notes_written': 2, 'items_recorded': 2})
+        self.assertEqual(result, {'notes_written': 2, 'decisions_recorded': 0, 'items_recorded': 2})
         self.assertEqual(self.rows(), {REPO: {
             'name': 'Acme Tool', 'link': REPO, 'job': 'code review', 'finding': 'Works.',
             'checked_on': '2026-01-05', 'sources': [SID, OTHER], 'decision': None, 'history': []}})
@@ -148,7 +148,8 @@ class LedgerTests(unittest.TestCase):
             self.publish(*items, notes=notes)
         written = self.snapshot()
         self.assertEqual(set(written), {f'{SID}.md', f'{OTHER}.md'})
-        self.assertEqual(self.publish(*items, notes=notes, now=later), {'notes_written': 0, 'items_recorded': 1})
+        self.assertEqual(self.publish(*items, notes=notes, now=later),
+                         {'notes_written': 0, 'decisions_recorded': 0, 'items_recorded': 1})
         self.assertEqual({k: v for k, v in self.snapshot().items() if k != 'ledger.json'}, written)
         self.assertEqual(self.rows()[REPO]['sources'], [SID])
         finished = self.snapshot()
