@@ -153,7 +153,7 @@ class ProofTests(Queue):
         self.assertNotIn('downloaded', json.dumps(self.saved))
 
     def test_proof_must_come_from_the_same_platform(self):
-        unknown = capture(None, url='https://example.org/watch')
+        unknown = capture(None, url='http://example.org/watch')
         self.answers = {'instagram-A': {'kind': 'ambiguous'}, 'tiktok-1': DOWNLOADED,
                         p.source_id(unknown['original_url']): {'kind': 'ambiguous'}}
         self.run_once(capture('A'), tiktok(1, 2), unknown)
