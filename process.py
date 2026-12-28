@@ -140,6 +140,8 @@ RULES = {
     'never-attempted': rule('This has not been tried since it was saved or reopened. Run again.'),
     'identity-conflict': rule('What came back did not match the saved post, so none of it was used. Open the '
                               'link to check which post it is.'),
+    'already-noted': rule('The link leads to a post that already has another note, so both notes were left alone. '
+                          'Drop this save to stop checking it.'),
     'local-assets-unavailable': rule('Files prepared earlier are missing or changed. Restore them, or ask for '
                                      'the save to be reopened.'),
     'local-ocr-setup-error': rule('The local text recognition helper is missing or failed. Build it as '
@@ -951,13 +953,19 @@ def run_batch(selected: list[dict], fetch: Callable, cache: dict, run_id: str,
         save_entry(cache, entry)
         persist(cache)  # A crash after this point is a retry, not a never-attempted source.
         resolution = resolve(capture) if resolve else {'source_id': sid}
+        resolved = resolution.get('source_id')
+        existing = copy.deepcopy(entries_by_source(cache).get(resolved)) if resolved != sid else None
+        if existing and existing.get('note_path') and entry.get('note_path'):
+            resolution = {'kind': 'already-noted'}  # Joining them would leave one note without a cache entry.
         if 'source_id' in resolution:
-            resolved = resolution['source_id']
-            existing = entries_by_source(cache).get(resolved)
-            if existing and resolved != sid:
-                existing = copy.deepcopy(existing)
-                existing['source_urls'] = list(dict.fromkeys(existing['source_urls'] + entry['source_urls']))
-                entry = existing
+            if existing:
+                urls = list(dict.fromkeys(existing['source_urls'] + entry['source_urls']))
+                if entry.get('note_path') and existing.get('outcome') not in {'ready', 'partial'}:
+                    merge_media_metadata(entry, existing)  # The reopened note still waits for its refresh.
+                else:
+                    existing['note_path'] = existing.get('note_path') or entry.get('note_path')
+                    entry = existing
+                entry['source_urls'] = urls
             entry['source_id'] = resolved
             save_entry(cache, entry)
             persist(cache)
@@ -1346,7 +1354,7 @@ def source_text(entry: dict, work: Path) -> str:
 
 def related_prior_notes(entry: dict, index: list[dict], work: Path) -> list[dict]:
     """Rank exact references first, then informative overlap with a note's subject."""
-    sid = entry['source_id']
+    sid, own_note = entry['source_id'], Path(entry.get('note_path') or '').name
     evidence_text = source_text(entry, work)
     linked_repos = frozenset(url for note in index for url in note['linked_repos'])
     refs, terms = memory_signals(evidence_text, linked_repos=linked_repos)
@@ -1355,7 +1363,7 @@ def related_prior_notes(entry: dict, index: list[dict], work: Path) -> list[dict
     frequency = Counter(term for note in index for term in note['terms'])
     ranked = []
     for note in index:
-        if note['summary']['source_id'] == sid:
+        if note['summary']['source_id'] == sid or note['summary']['filename'] == own_note:
             continue
         exact = refs & note['refs']
         overlap = terms & note['terms']
@@ -1705,6 +1713,10 @@ def reconcile_notes(notes_dir: Path, cache: dict, *, prior_index: list[dict] | N
             prior_index.append(prior_note_summary(path, document))
         note = document['metadata']
         sid = note['source_id']
+        linked = result['urls'].get(url_hash(note['source_url']), {})
+        # A link-hash ID stands in until the link gives up its post. The note takes the post's ID when next published.
+        if sid.startswith('url-') and linked.get('note_path') and Path(linked['note_path']).resolve() == path.resolve():
+            sid = linked['source_id']
         if sid in seen:
             raise ConflictError(f'Multiple notes for {sid}; leave them intact and reconcile manually.')
         seen.add(sid)
@@ -1777,6 +1789,8 @@ def safe_write_note(path: Path, text: str, expected_text: str | None, *, decisio
         old, new = previous['metadata'], proposed['metadata']
         agent_fields = {'processed_at', 'status', 'blocked_reason', 'source_urls', 'preparation_run_id'} | MEDIA_FIELDS
         allowed = apply_decision(old, decision) if decision else old
+        if old['source_id'].startswith('url-') and not new['source_id'].startswith('url-'):
+            allowed = {**allowed, 'source_id': new['source_id']}  # The link has since given up its post.
         for field in dict.fromkeys([*old, *DECISION_FIELDS]):
             if field not in agent_fields and new.get(field) != allowed.get(field):
                 raise ConflictError(f'Would alter preserved note field: {field}.')
@@ -3154,7 +3168,7 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, wor
                         'source_urls': entry['source_urls'], 'saved_at': entry['saved_at'],
                         'first_published_at': now.isoformat(), 'review': 'new', 'acted_on': None,
                         'reference_only': False}
-        metadata.update(processed_at=now.isoformat(), status=entry['outcome'],
+        metadata.update(source_id=sid, processed_at=now.isoformat(), status=entry['outcome'],
                         blocked_reason=entry.get('blocked_reason'), preparation_run_id=entry['preparation_run_id'])
         merge_media_metadata(metadata, entry)
         metadata['source_urls'] = list(dict.fromkeys(metadata.get('source_urls', [metadata['source_url']]) + entry['source_urls']))

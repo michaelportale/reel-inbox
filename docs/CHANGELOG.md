@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-27 - A reopened share link keeps its note
+- Why: a save published before its post was known has a `url-` ID. If a reopened link then gave up its post, the cache took the real ID and the note did not, so every later command stopped with "Note/cache identity conflict".
+- The note is now recognized by its cached path and takes the real ID when its refresh is published. Its filename, Next action, Human notes and decision stay. A cache already stuck this way recovers on the next command.
+- If the same post was also saved by its own link but has no note yet, both saves join under the existing note.
+- If that post already has another note, both notes stay as they are and the reopened save waits as `already-noted` until it is dropped.
+- A note whose link belongs to a different save is still refused.
+- Checked with synthetic tests only, not with real share links.
+
 ## 2026-12-27 - Closer reading of text-heavy videos
 - Why: videos that flash a new list card every second or two lost much of their on-screen text.
 - Videos get a second pass at about one frame per second. Up to 24 more frames are kept where they show text the first frames missed, so evidence holds at most 48. Older preparations still verify.

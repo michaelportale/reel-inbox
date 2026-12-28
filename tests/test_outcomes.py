@@ -275,7 +275,7 @@ class DropTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         base = Path(scratch.name).resolve()
-        self.vault, self.work = base / 'vault', base / 'work'
+        self.vault, self.work, self.resolved = base / 'vault', base / 'work', {}
         self.vault.mkdir()
         self.work.mkdir()
         (self.vault / 'inbox.md').write_text(p.HEADER + ''.join(
@@ -343,7 +343,7 @@ class DropTests(unittest.TestCase):
 
     def with_model(self):
         model = self.work / 'model'
-        model.mkdir()
+        model.mkdir(exist_ok=True)
         (model / 'config.json').touch()
         (model / 'weights.npz').touch()
         self.configure(model)
@@ -351,7 +351,8 @@ class DropTests(unittest.TestCase):
     def run_once(self, answers, *arguments):
         """Run the real command with these answers in place of retrieval."""
         with patch('process.MediaAdapter') as adapter:
-            adapter.return_value.resolve.side_effect = lambda c: {'source_id': c['source_id']}
+            adapter.return_value.resolve.side_effect = lambda c: {
+                'source_id': self.resolved.get(c['source_id'], c['source_id'])}
             adapter.return_value.prepare.side_effect = lambda c: copy.copy(answers[c['source_id']])
             code, out, err = self.main(*arguments)
         self.assertEqual((code, err), (0, ''))
@@ -366,19 +367,19 @@ class DropTests(unittest.TestCase):
             'advice': p.RULES['timeout'].advice})
         self.assertEqual(json.loads(Path(manifest['manifest_path']).read_text())['waiting'], manifest['waiting'])
 
-    def published(self):
-        """Publish instagram-Done as a ready note the owner adopted; returns its path and bytes."""
+    def published(self, sid='instagram-Done'):
+        """Publish a source as a ready note the owner adopted; returns its path and bytes."""
         self.with_model()
         state = p.read_cache(self.cache)
-        p.save_entry(state, {**self.entry('instagram-Done'), 'outcome': 'ready', 'blocked_reason': None})
+        p.save_entry(state, {**self.entry(sid), 'outcome': 'ready', 'blocked_reason': None})
         p.write_cache(self.cache, state)
         bundle = self.work / 'bundle.json'
         bundle.write_text(json.dumps({'notes': [{
-            'source_id': 'instagram-Done', 'preparation_run_id': 'old', 'expected_sha256': None, 'title': 'Synthetic',
+            'source_id': sid, 'preparation_run_id': 'old', 'expected_sha256': None, 'title': 'Synthetic',
             'claim': 'Claim', 'verdict': 'Verdict', 'artifacts': 'None', 'next_action': 'Try it.',
             'decision': {'choice': 'adopt', 'said': 'I use it'}}]}))
         self.run_once({}, '--publish', str(bundle))
-        note = self.vault / 'notes' / 'instagram-Done.md'
+        note = self.vault / 'notes' / f'{sid}.md'
         return note, note.read_bytes()
 
     def assert_note_stands(self, manifest, note, before):
@@ -417,6 +418,127 @@ class DropTests(unittest.TestCase):
                     waiting = [row['source_id'] for row in manifest['waiting']]
                     self.assertEqual('instagram-Done' in waiting, number < 2)
                 self.assert_note_stands(manifest, note, before)
+
+    def published_share(self, url='https://www.instagram.com/share/reel/Synthetic1/', resolved='instagram-Real'):
+        """Publish a share link whose post was unknown; from now on it resolves to that post."""
+        sid = p.source_id(url)
+        self.assertTrue(sid.startswith('url-'))
+        self.save(url)
+        state = p.read_cache(self.cache)
+        entry = p.initial_entry({**capture(None, 12, url), 'source_id': sid})
+        p.save_entry(state, {**entry, 'attempted': True, 'preparation_run_id': 'old'})
+        p.write_cache(self.cache, state)
+        note, before = self.published(sid)
+        self.resolved[sid] = resolved
+        return sid, note, before
+
+    def save(self, url):
+        with (self.vault / 'inbox.md').open('a') as inbox:
+            inbox.write(f'2026-12-12T09:00:00-05:00\t{url}\n')
+
+    def refresh(self, sid, manifest, note):
+        """Publish the refreshed evidence for a note, as triage would."""
+        pending, = [row for row in manifest['pending_notes'] if row['source_id'] == sid]
+        self.assertEqual(pending['note_path'], str(note))
+        bundle = self.work / 'refresh.json'
+        bundle.write_text(json.dumps({'notes': [{
+            'source_id': sid, 'preparation_run_id': pending['preparation_run_id'],
+            'expected_sha256': p.url_hash(note.read_text()), 'title': 'Refreshed', 'claim': 'New claim',
+            'verdict': 'New verdict', 'artifacts': 'None', 'next_action': 'Agent text.'}]}))
+        self.run_once({}, '--publish', str(bundle))
+
+    def notes(self):
+        return sorted(path.name for path in (self.vault / 'notes').iterdir())
+
+    def test_a_reopened_share_link_that_finds_its_post_keeps_its_note(self):
+        for url, real, link in (
+                ('https://www.instagram.com/share/reel/Synthetic1/', 'instagram-Real',
+                 'https://www.instagram.com/reel/Real/'),
+                ('https://vm.tiktok.com/Synthetic1/', 'tiktok-123', 'https://www.tiktok.com/@example/video/123')):
+            with self.subTest(real):
+                self.setUp()
+                sid, note, before = self.published_share(url, real)
+                note.write_text(before.decode().replace('## Human notes\n', '## Human notes\n\nMine.\n')
+                                .replace('# Synthetic\n', '# Synthetic ACME\n'))
+                old = p.read_note(note)
+                answers = {'instagram-A': {'kind': 'timeout'}, 'instagram-Done': {'kind': 'timeout'},
+                           real: {'kind': 'ready', 'assets': {'caption': 'Synthetic ACME claim.'}}}
+                manifest = self.run_once(answers, '--reopen', sid)
+                self.assertEqual(p.read_note(note), old)
+                pending, = [row for row in manifest['pending_notes'] if row['source_id'] == real]
+                self.assertEqual(pending['related_prior_notes'], [])
+                self.refresh(real, self.run_once(answers), note)
+                new = p.read_note(note)
+                self.assertEqual(new['metadata']['source_id'], real)
+                for field in ('source_url', 'saved_at', 'first_published_at', 'review', 'acted_on', 'decision'):
+                    self.assertEqual(new['metadata'][field], old['metadata'][field], field)
+                self.assertEqual(p.human_sections(new['body']), p.human_sections(old['body']))
+                self.assertIn('Mine.', new['body'])
+                self.assertIn('Try it.', new['body'])
+                self.assertIn('New claim', new['body'])
+                with self.assertRaisesRegex(p.ConflictError, 'source_id'):  # Only a stand-in ID may change.
+                    p.safe_write_note(note, new['text'].replace(real, real + '4', 1), new['text'])
+                # The post's own link is the same save, even after the cache is lost.
+                self.save(link)
+                self.cache.unlink()
+                manifest = self.run_once(answers)
+                self.assertNotIn(real, [row['source_id'] for row in manifest['selected'] + manifest['pending_notes']])
+                self.assertEqual(self.notes(), [note.name])
+
+    def test_a_share_link_that_finds_its_post_keeps_its_note_when_the_refresh_ends(self):
+        sid, note, before = self.published_share()
+        answers = {'instagram-A': {'kind': 'timeout'}, 'instagram-Real': {'kind': 'timeout'}}
+        self.run_once(answers, '--reopen', sid)
+        self.assertEqual(self.run_once({}, '--drop', 'instagram-Real'),
+                         {'mode': 'dropped', 'closed': [], 'kept_notes': ['instagram-Real']})
+        manifest = self.run_once(answers)
+        self.assertNotIn('instagram-Real', [row['source_id'] for row in manifest['waiting']])
+        self.assertEqual(note.read_bytes(), before)
+        entry = self.entry('instagram-Real')
+        self.assertEqual((entry['outcome'], entry['processed']), ('ready', True))
+
+    def test_a_share_link_that_finds_a_post_without_a_note_brings_its_own(self):
+        prepared = {'outcome': 'ready', 'preparation_run_id': 'other', 'assets': {'caption': 'Synthetic claim.'}}
+        for fields in ({'temporary_reason': 'timeout'}, prepared,
+                       {'outcome': 'blocked', 'blocked_reason': 'retrieval-failed', 'preparation_run_id': 'other'}):
+            with self.subTest(fields):
+                self.setUp()
+                sid, note, before = self.published_share()
+                self.save('https://www.instagram.com/reel/Real/')
+                state = p.read_cache(self.cache)
+                entry = p.initial_entry({**capture('Real', 12), 'source_id': 'instagram-Real'})
+                p.save_entry(state, {**entry, 'attempted': True, **fields})
+                p.write_cache(self.cache, state)
+                answers = {'instagram-A': {'kind': 'timeout'}, 'instagram-Real': {'kind': 'timeout'}}
+                self.run_once(answers, '--reopen', sid)
+                self.assertEqual(note.read_bytes(), before)
+                answers['instagram-Real'] = {'kind': 'ready', 'assets': {'caption': 'Synthetic claim.'}}
+                self.refresh('instagram-Real', self.run_once(answers), note)
+                self.assertEqual(self.notes(), [note.name])
+
+    def test_two_notes_for_one_post_are_both_left_alone(self):
+        sid, note, before = self.published_share(resolved='instagram-Done')
+        other, other_before = self.published()
+        answers = {'instagram-A': {'kind': 'timeout'}}
+        manifest = self.run_once(answers, '--reopen', sid)
+        self.assertEqual({row['source_id']: row['reason'] for row in manifest['waiting']},
+                         {'instagram-A': 'timeout', sid: 'already-noted'})
+        self.run_once({}, '--drop', sid)
+        self.assertEqual(self.run_once(answers)['pending_notes'], [])
+        self.assertEqual((note.read_bytes(), other.read_bytes()), (before, other_before))
+
+    def test_a_note_whose_link_belongs_to_another_save_is_refused(self):
+        sid, note, before = self.published_share()
+        for note_path in (None, str(self.vault / 'notes' / 'instagram-Real.md')):
+            with self.subTest(note_path):
+                state = p.read_cache(self.cache)
+                entry = next(e for e in state['urls'].values() if e['source_urls'][0].endswith('/share/reel/Synthetic1/'))
+                p.save_entry(state, {**entry, 'source_id': 'instagram-Real', 'note_path': note_path})
+                p.write_cache(self.cache, state)
+                code, _, err = self.main()
+                self.assertEqual(code, 2)
+                self.assertIn('identity conflict', err)
+                self.assertEqual(note.read_bytes(), before)
 
     def test_drop_refuses_and_changes_nothing(self):
         before = self.cache.read_bytes()
