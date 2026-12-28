@@ -257,6 +257,49 @@ class LedgerTests(unittest.TestCase):
         placeholder.unlink()
         self.assertEqual(p.read_ledger(self.ledger_path), p.new_ledger())
 
+    def test_text_the_ledger_cannot_store_is_refused_before_any_write(self):
+        for item in (tool(finding='cut \ud83d off'), tool(decision=said('adopt', 'cut \ud83d off'))):
+            with self.assertRaisesRegex(p.InputError, 'ledger', msg=repr(item)):
+                self.publish(item)
+            self.assertEqual(list(self.vault.rglob('*.*')), [])
+
+    def test_a_name_only_row_is_not_handed_to_one_of_several_links(self):
+        self.publish(tool('Orca', None, decision=said('decline')))
+        before = self.snapshot()
+        first, second = tool('Orca', 'https://github.com/a/orca'), tool('Orca', 'https://github.com/b/orca')
+        for items in ((first, second), (second, first)):
+            with self.assertRaisesRegex(p.InputError, 'Orca'):
+                self.publish(*items)
+            self.assertEqual(self.snapshot(), before)
+        self.publish(first)
+        self.publish(second)
+        decisions = {key: row['decision'] and row['decision']['choice'] for key, row in self.rows().items()}
+        self.assertEqual(decisions, {'https://github.com/a/orca': 'decline', 'https://github.com/b/orca': None})
+
+    def test_another_tool_in_the_same_repository_does_not_inherit_the_row(self):
+        pdf = tool('PDF skill', 'https://github.com/acme/skills/tree/main/pdf', decision=said('decline'))
+        docx = tool('Docx skill', 'https://github.com/acme/skills/tree/main/docx', source_id=OTHER)
+        with self.assertRaisesRegex(p.InputError, 'PDF skill.*Docx skill.*leave out the link'):
+            self.publish(pdf, docx)
+        self.assertEqual(self.snapshot(), {})
+        self.publish(pdf)
+        before = self.snapshot()
+        with self.assertRaisesRegex(p.InputError, 'PDF skill.*Docx skill.*leave out the link'):
+            self.publish(docx)
+        self.assertEqual(self.snapshot(), before)
+        unlinked = {key: value for key, value in docx.items() if key != 'link'}
+        for _ in range(2):
+            self.publish(unlinked)
+        self.assertEqual(list(self.rows()), ['https://github.com/acme/skills', 'name:docx-skill'])
+        row = self.rows()['name:docx-skill']
+        self.assertEqual((row['sources'], row['decision']), ([OTHER], None))
+
+    def test_known_command_finds_a_short_name_asked_for_whole(self):
+        self.publish(tool('Zed', None, decision=said('decline')))
+        for text, names in (('zed', ['Zed']), (' ZED ', ['Zed']), ('is Zed fast', [])):
+            code, out, _ = self.run_main('--known', text)
+            self.assertEqual((code, [row['name'] for row in json.loads(out)['items']]), (0, names), text)
+
     def test_missing_source_id_is_named(self):
         note = self.note()
         del note['source_id']

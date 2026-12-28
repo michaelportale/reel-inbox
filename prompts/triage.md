@@ -58,7 +58,7 @@ When Michael asks about profile drift, or several explicit decisions establish a
 
 `ledger.json` in the vault holds one row per tool: what it does, what was found, the posts it came from and what the owner decided. Only `--publish` and `--decide` write it. Never edit it by hand. If a command reports it as unreadable or not downloaded, stop and tell the owner.
 
-Each pending entry's `known_items` lists rows that its text names by link or whole name. It can miss a tool the text calls something else, and it stops at 60 rows. Before calling any tool new, look it up with `.venv/bin/python process.py --known "NAME OR LINK"`. To find rivals, ask for the job, such as `--known "code review"`.
+Each pending entry's `known_items` lists rows that its text names by link or whole name. It can miss a tool the text calls something else or one with a name under 4 letters, and it stops at 60 rows. Before calling any tool new, look it up with `.venv/bin/python process.py --known "NAME OR LINK"`. To find rivals, ask for the job, such as `--known "code review"`.
 
 - A row with a decision is settled. Do not bring the tool up again unless the owner asks, or this post shows something that would change the decision. Say which.
 - A row without a decision has been seen but not decided, so it counts as new.
@@ -76,6 +76,7 @@ Add `"items"` to the bundle, or to a `--decide` file, one for each tool:
 - `source_id` is the post it came from, which needs a note in this bundle or already in the vault. Only a `--decide` item may leave it out.
 - `decision` takes the same `choice`, `said` and `used_on` as a note's, and only when the owner said it about this tool. Seeing a tool again never clears its decision; a new one moves the old one into the row's history.
 - When two tools share a name, give the link. The publisher refuses a name that matches more than one.
+- A link holds one tool name, and a GitHub link counts as its whole repository. For the same tool, use the recorded name; for a different tool in that repository, leave out the link.
 
 ## List and prompt posts
 

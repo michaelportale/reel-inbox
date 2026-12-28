@@ -6,7 +6,8 @@
 - Each pending entry in the manifest lists `known_items`. `process.py --known TEXT` prints matching rows without the owner's words.
 - Running the same bundle or `--decide` file again now finishes an interrupted write instead of reporting a conflict.
 - Misspelled decision, item or top-level payload fields and a missing `source_id` are refused with a clear message.
-- A ledger that iCloud has not downloaded yet is reported, not treated as empty. `--decide` no longer indexes prior notes.
+- A ledger that iCloud has not downloaded yet is reported, not treated as empty.
+- An item that would give one tool another tool's decision (same repository link, or one name-only row and several links) is refused, as is text the ledger cannot store. `--decide` no longer indexes prior notes.
 - Checked with synthetic tests only. Not tried on the real vault. Starting rows from earlier decisions are not filled in yet.
 
 ## 2026-12-27 - Weekly digest retired

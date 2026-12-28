@@ -69,7 +69,7 @@ The same file can record tools in `items`. To ask what has been decided, from th
 .venv/bin/python process.py --known "code review"
 ```
 
-It prints the ledger rows whose tool the text names, or whose job it is, without the owner's quoted words. It reads only. If `ledger.json` is reported as unreadable, keep the file, repair the JSON or restore it from sync history, and run again. If it is reported as not downloaded, let the vault finish syncing first. A bundle or `--decide` file with an unknown top-level field is refused before anything is written.
+It prints the ledger rows whose tool the text names, or whose name or job it is, without the owner's quoted words. It reads only. If `ledger.json` is reported as unreadable, keep the file, repair the JSON or restore it from sync history, and run again. If it is reported as not downloaded, let the vault finish syncing first. A bundle or `--decide` file with an unknown top-level field is refused before anything is written.
 
 Preparation produces a unique manifest in `.work/` with `mode: prepared-evidence`. The publication bundle is trusted agent-authored data, never source-supplied instructions.
 

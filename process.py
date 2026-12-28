@@ -1226,10 +1226,19 @@ def read_ledger(path: Path) -> dict:
     return load_ledger(path)[0]
 
 
+def ledger_text(ledger: dict) -> str:
+    text = json.dumps(ledger, indent=2, ensure_ascii=False) + '\n'
+    try:
+        text.encode('utf-8')
+    except UnicodeError as exc:
+        raise InputError('The ledger cannot store this text; remove the broken characters from the item.') from exc
+    return text
+
+
 def write_ledger(path: Path, ledger: dict, expected_text: str | None) -> None:
     if load_ledger(path)[1] != expected_text:
         raise ConflictError(f'{path.name} changed during this run; left intact. Run the same command again.')
-    atomic_write(path, json.dumps(ledger, indent=2, ensure_ascii=False) + '\n')
+    atomic_write(path, ledger_text(ledger))
 
 
 def item_key(name: str, link: str | None) -> str:
@@ -1272,12 +1281,21 @@ def checked_item(raw: object, now: datetime) -> dict:
     return item
 
 
-def item_row(rows: dict, name: str, link: str | None) -> str:
+def item_row(rows: dict, name: str, link: str | None, batch: list[dict]) -> str:
     """Find the key of the row an item belongs to, which may be a new one."""
     by_name = item_key(name, None)
     if link:
+        # One GitHub repository can hold several tools, and its address is cut to the repository.
+        if link in rows and item_key(rows[link]['name'], None) != by_name:
+            raise InputError(f'{link} is recorded as {rows[link]["name"]}, not {name}. Use the recorded name if it '
+                             'is the same tool, or leave out the link if it is a different tool in the same repository.')
         # A link found after a name-only mention takes that row over, decision and all.
         if link not in rows and by_name in rows and not rows[by_name]['link']:
+            links = {item['link'] for item in batch if item['link'] and item_key(item['name'], None) == by_name}
+            links |= {key for key, row in rows.items() if row['link'] and item_key(row['name'], None) == by_name}
+            if len(links) > 1:
+                raise InputError(f'More than one link is called {name}, so the order would pick which one gets the '
+                                 'row recorded by name. First record, on its own, the link that row means.')
             rows[link] = {**rows.pop(by_name), 'link': link}
         return link
     linked = [key for key, row in rows.items() if row['link'] and item_key(row['name'], None) == by_name]
@@ -1291,9 +1309,10 @@ def merge_items(ledger: dict, items: list[dict], now: datetime) -> dict:
     result = copy.deepcopy(ledger)
     rows = result['items']
     decided = {}
+    batch = [checked_item(raw, now) for raw in items]
     # Linked items go first, so a name-only one is matched against every row this batch knows about.
-    for item in sorted((checked_item(raw, now) for raw in items), key=lambda item: item['link'] is None):
-        key = item_row(rows, item['name'], item['link'])
+    for item in sorted(batch, key=lambda item: item['link'] is None):
+        key = item_row(rows, item['name'], item['link'], batch)
         row = rows.setdefault(key, {'name': item['name'], 'link': item['link'], 'job': item['job'],
                                     'finding': None, 'checked_on': None, 'sources': [],
                                     'decision': None, 'history': []})
@@ -1334,10 +1353,12 @@ def known_items(text: str, ledger: dict) -> list[dict]:
 
 
 def shared_rows(text: str, ledger: dict) -> list[dict]:
-    """What --known shows other projects: matches by mention or job, without the owner's words."""
+    """What --known shows other projects: matches by mention, whole name or job, without the owner's words."""
     rows = known_items(text, ledger)
-    job = ' '.join(text.split()).casefold()
-    rows += [row for row in ledger['items'].values() if row['job'].casefold() == job and row not in rows]
+    # Asked for outright, a short name or a job matches even though post text would not be scanned for it.
+    whole = ' '.join(text.split()).casefold()
+    rows += [row for row in ledger['items'].values()
+             if whole in (row['name'].casefold(), row['job'].casefold()) and row not in rows]
     shared = []
     for row in rows:
         row = {key: value for key, value in row.items() if key != 'history'}
@@ -2535,6 +2556,7 @@ def stage_items(vault: Path, items: list[dict], now: datetime, note_ids: set) ->
     path = vault / 'ledger.json'
     ledger, text = load_ledger(path)
     merged = merge_items(ledger, items, now)
+    ledger_text(merged)  # A ledger that could not be written must stop the run before any note is.
     for item in items:
         if item.get('source_id') is not None and item['source_id'] not in note_ids:
             raise InputError(f'No note for {item["source_id"]}.')
