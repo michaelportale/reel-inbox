@@ -8,8 +8,6 @@ first_published_at: '2026-01-05T15:00:00+00:00'
 review: new
 acted_on: null
 reference_only: false
-digest_weeks:
-- 2026-W02
 processed_at: '2026-01-05T15:00:00+00:00'
 status: ready
 blocked_reason: null

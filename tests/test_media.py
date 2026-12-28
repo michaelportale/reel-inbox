@@ -243,8 +243,7 @@ class MediaLifecycleTests(unittest.TestCase):
             cache = p.new_cache()
             p.save_entry(cache, e)
             bundle = {'notes': [{'source_id': 'instagram-A', 'preparation_run_id': 'run', 'expected_sha256': None,
-                       'title': 'Fixture', 'claim': 'Claim', 'verdict': 'Verdict', 'artifacts': 'Evidence', 'next_action': 'Review'}],
-                      'digest': [], 'digest_expected_sha256': None}
+                       'title': 'Fixture', 'claim': 'Claim', 'verdict': 'Verdict', 'artifacts': 'Evidence', 'next_action': 'Review'}]}
             p.publish_bundle(bundle, root, cache, NOW)
             recovered = p.reconcile_notes(root/'notes', p.new_cache())
             self.assertEqual(p.entries_by_source(recovered)['instagram-A']['media_kind'], 'video')

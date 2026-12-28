@@ -41,7 +41,7 @@ class GitIgnoreTests(unittest.TestCase):
             '.work/assets/instagram-EXAMPLE/run/transcript.json',
             '.work/assets/instagram-EXAMPLE/run/frame-0001s.jpg',
             '.work/assets/instagram-EXAMPLE/run/media.mp4',
-            'inbox.md', 'digest.md', 'profile.md', 'notes/instagram-EXAMPLE.md',
+            'inbox.md', 'digest.md', 'profile.md', 'ledger.json', 'notes/instagram-EXAMPLE.md',
             'nested/notes/tiktok-123.md', 'transcripts/source.json',
             'media/source.mp4', 'models/weights.safetensors',
         ])
@@ -49,6 +49,7 @@ class GitIgnoreTests(unittest.TestCase):
     def test_copied_breakdowns_and_runtime_records_are_ignored(self):
         self.assert_ignored([
             'inbox.md.before-change', 'digest.md.backup', 'profile.md.bak',
+            'ledger.json.backup', 'ledger.json.abc.part', 'nested/ledger.json',
             'instagram-EXAMPLE.md', 'nested/tiktok-123.md', 'url-abc.md.backup',
             'breakdowns/source.md', 'captures/links.txt', 'exports/review.csv',
             'reels/source.json', 'frames/frame.jpg',

@@ -10,18 +10,20 @@ import argparse
 import copy
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
+import errno
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import time
-from typing import Callable
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit, urljoin
+from typing import Callable, NamedTuple
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit, urljoin
 import socket
 import ssl
 import ipaddress
@@ -30,22 +32,48 @@ import threading
 import signal
 
 HEADER = 'Capture log — do not edit by hand; use source notes for decisions.'
-LOGIN_MESSAGE = 'Re-login to the dedicated profile; affected links remain queued.'
+LOGIN_MESSAGE = 'The run stopped because two posts needed a login, which this tool does not use.'
 SLIDES_REFUSED_MESSAGE = ('Instagram refused the slide fetch. Add screenshots to the listed folder, '
                           'or check for a newer instaloader.')
 SLIDES_UNREADABLE_MESSAGE = 'The slides folder in the vault cannot be read. Check it in Finder.'
 TERMINAL = {'ready', 'partial', 'blocked'}
-STOP = {'network', 'rate-limit', 'login'}
 BLOCKED = {'not-video', 'removed', 'private', 'unresolved-url', 'retrieval-failed'}
-# Refusals that repeat identically on every run; without a cap they occupy batch slots forever.
-REFUSED = {'unsupported-url', 'unsupported-platform', 'unsafe-redirect', 'duration-limit',
-           'post-unavailable', 'carousel-not-readable'}
-# Why an image post is still waiting; the owner can usually help by adding screenshots.
-SLIDE_WAITING = {'carousel-fetch-unavailable', 'carousel-fetch-skipped', 'post-unavailable',
-                 'carousel-not-readable', 'slides-not-synced', 'screenshots-over-limit', 'slide-images-unreadable'}
+# What the owner can say about a save, and what each choice sets in its note.
+CHOICES = {
+    'decline': {'review': 'skip', 'reference_only': False},
+    'later': {'review': 'later', 'reference_only': False},
+    'reference': {'review': 'keep', 'reference_only': True},
+    'trial': {'review': 'keep', 'reference_only': False},
+    'adopt': {'review': 'keep', 'reference_only': False},
+}
+# Only a decision in the owner's own words may change these on an existing note.
+DECISION_FIELDS = ('review', 'reference_only', 'acted_on', 'decision')
+DECISION_KEYS = {'choice', 'said', 'used_on'}
+NOTE_KEYS = {'source_id', 'preparation_run_id', 'expected_sha256', 'title', 'claim', 'verdict', 'artifacts',
+             'next_action', 'human_notes', 'decision'}
+# The two digest keys are leftovers that old bundles may still carry.
+BUNDLE_KEYS = {'notes', 'items', 'trials', 'digest', 'digest_expected_sha256'}
+DECIDE_KEYS = {'decisions', 'items', 'trials'}
+ITEM_KEYS = {'name', 'link', 'job', 'finding', 'checked_on', 'source_id', 'decision'}
+NAME_LIMIT = 100
+KNOWN_LIMIT = 60
+# What opens a trial; a rerun is recognized by all of these being the same.
+TRIAL_FIELDS = ('question', 'job', 'items', 'limit_minutes', 'success', 'project', 'said')
+QUESTION_LIMIT, SUCCESS_LIMIT, RESULT_LIMIT = 200, 300, 500
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
 MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'unknown'}
 SLIDE_LIMIT = 20
+# Evidence frames: visual_sample_times' 16 cuts and 8 coverage points, then what the text scan adds.
+BASE_FRAME_LIMIT = 16 + 8
+SCAN_FRAME_LIMIT = 24
+FRAME_LIMIT = BASE_FRAME_LIMIT + SCAN_FRAME_LIMIT
+# Unseen words that keep a frame with no neighbor to confirm it: a misread adds a few, never a whole card.
+CARD_WORDS = 20
+SCAN_LIMIT = 180
+# The closer text scan's own budget for extraction and reading, inside the source's deadline.
+SCAN_SECONDS = 60
+OCR_BATCH = 24
+SCAN_GAP = 'Closer text scan did not finish.'
 SLIDE_PAGE_BYTES = 5 * 1024**2
 SLIDE_BYTES = 20 * 1024**2
 SLIDE_POST_BYTES = 100 * 1024**2
@@ -55,6 +83,97 @@ SF_DATALESS = 0x40000000
 # What the fetch worker may report besides a fetched or video post.
 SLIDE_FAILURES = {'rate-limit', 'network', 'timeout', 'post-unavailable', 'carousel-fetch-unavailable',
                   'carousel-not-readable', 'identity-conflict', 'local-slide-write-error', 'local-fetch-setup-error'}
+
+
+class Rule(NamedTuple):
+    """What one kind of failure does to the run and to the save that returned it."""
+    stops: str  # 'never', 'now', or 'second': at the second different post in a run
+    closes: str  # 'never', 'three-runs', or 'three-proven-runs': counts a run only if another post downloaded
+    takes_turn: bool  # False leaves the save its place in the queue
+    advice: str
+
+
+def rule(advice: str, *, stops: str = 'never', closes: str = 'never', takes_turn: bool = True) -> Rule:
+    return Rule(stops, closes, takes_turn, advice)
+
+
+# A kind without a rule, such as one an older cache kept, never stops the run or closes a save.
+UNKNOWN_RULE = rule('The last attempt did not finish. It is tried again on a later run.')
+RULES = {
+    'rate-limit': rule('The site asked us to slow down, so the run stopped. Run again later.',
+                       stops='now', takes_turn=False),
+    'network': rule('The network could not be reached, so the run stopped. Check the connection and run again.',
+                    stops='now', takes_turn=False),
+    'login': rule('This post needs a login, which this tool does not use. For an Instagram post you can open, make '
+                  'its slides folder as docs/setup.md describes and add screenshots. A run counts toward closing it '
+                  'only if another post from the same site downloaded.', stops='second', closes='three-proven-runs'),
+    'ambiguous': rule('The site gave no clear reason for the failure, so it is tried again. A run counts toward '
+                      'closing it only if another post from the same site downloaded.', closes='three-proven-runs'),
+    'timeout': rule('The request or the processing took too long. Run again.'),
+    'unsupported-url': rule("This link is not a kind of post the tool can read, so save the post's own link. "
+                            'This one closes after three runs.', closes='three-runs'),
+    'unsupported-platform': rule('This site is not supported, or TikTok is turned off in the config. The save '
+                                 'closes after three runs.', closes='three-runs'),
+    'unsafe-redirect': rule('The share link led somewhere the tool will not follow, so save the full post link. '
+                            'This one closes after three runs.', closes='three-runs'),
+    'duration-limit': rule('The video is longer than ten minutes or has no usable length. The save closes after '
+                           'three runs.', closes='three-runs'),
+    'post-unavailable': rule('The post is gone or needs a login, and the save closes after three runs. '
+                             'Screenshots help only if you can still open the post.',
+                             closes='three-runs'),
+    'carousel-not-readable': rule('The post is over a slide or size limit, or every slide is a video, and the '
+                                  'save closes after three runs. Add up to 20 screenshots of the slides that '
+                                  'matter.', closes='three-runs'),
+    'carousel-fetch-unavailable': rule('Instagram refused the slide fetch or gave an answer the tool could not '
+                                       'read. Add screenshots to the folder, or check for a newer instaloader.'),
+    'carousel-fetch-skipped': rule('This post was not asked for, because two others were refused earlier in the '
+                                   'run. Run again later.', takes_turn=False),
+    'slides-not-synced': rule('A screenshot is not fully on this Mac or changed while being read, or the folder '
+                              'cannot be read. Download its files or fix its permissions in Finder, then run '
+                              'again.'),
+    'screenshots-over-limit': rule('There are too many screenshots, or they are too large. Trim them to the '
+                                   'limits in docs/setup.md and run again.'),
+    'slide-images-unreadable': rule('Text recognition could not read any image in the post. Add screenshots to '
+                                    'its folder, or replace the ones there.'),
+    'screenshots-changed': rule('The screenshots changed after preparation and the save has not been prepared '
+                                'again yet. Run again.'),
+    'never-attempted': rule('This has not been tried since it was saved or reopened. Run again.'),
+    'identity-conflict': rule('What came back did not match the saved post, so none of it was used. Open the '
+                              'link to check which post it is.'),
+    'local-assets-unavailable': rule('Files prepared earlier are missing or changed. Restore them, or ask for '
+                                     'the save to be reopened.'),
+    'local-ocr-setup-error': rule('The local text recognition helper is missing or failed. Build it as '
+                                  'docs/setup.md describes, then run again.'),
+    'local-fetch-setup-error': rule('The slide fetcher could not run. Install the versions in requirements.txt, '
+                                    'then run again.'),
+    'local-slide-write-error': rule('This Mac could not save the slides. Free some disk space and run again.'),
+    'local-transcription-error': rule('Transcription failed on this Mac. Check the local model and run again.'),
+    'local-preparation-error': rule('Processing the files failed on this Mac. Check ffmpeg and free disk space, '
+                                    'then run again.'),
+    'unexpected-media-output': rule('The download produced files the tool did not expect, so they were not '
+                                    'used. Check for a newer yt-dlp.'),
+    'media-unavailable-or-size-limit': rule('No usable video file came down, possibly because it is over 100 MiB. '
+                                            'It is tried again; if it is too large, you can drop it.'),
+    'media-byte-limit': rule('The video is over the 100 MiB limit. It is tried again; you can drop it.'),
+    'source-disk-limit': rule('The files for this post went over the 250 MiB limit. It is tried again; you can '
+                              'drop it.'),
+    'derived-json-limit': rule("The post's data files went over the size limit. It is tried again; you can "
+                               'drop it.'),
+    'metadata-output-limit': rule('The downloader returned more output than the tool accepts. Check for a newer '
+                                  'yt-dlp.'),
+    'source-time-limit': rule('This post used up its fifteen minutes. Run again.'),
+}
+
+
+def rule_for(kind: str | None) -> Rule:
+    return RULES.get(kind, UNKNOWN_RULE)
+
+
+class Downloaded(dict):
+    """A result whose post's media or slides came over the network in this run.
+
+    The mark is the type rather than a key, so no receipt or cache can keep it for a later run.
+    """
 
 
 class InputError(ValueError):
@@ -186,6 +305,92 @@ def timestamp(value: str) -> datetime:
         return parsed
     except (ValueError, AttributeError) as exc:
         raise InputError('Use an absolute ISO timestamp with timezone.') from exc
+
+
+def real_day(value: object) -> str:
+    from datetime import date
+    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+        raise InputError('Use an absolute YYYY-MM-DD date.')
+    try:
+        date.fromisoformat(value)
+    except ValueError as exc:
+        raise InputError('Use an absolute YYYY-MM-DD date.') from exc
+    return value
+
+
+def check_choice(decision: object) -> None:
+    if not isinstance(decision, dict):
+        raise InputError('A decision must be a mapping.')
+    if not isinstance(decision.get('choice'), str) or decision['choice'] not in CHOICES:
+        raise InputError('Decision choice must be one of: ' + ', '.join(CHOICES) + '.')
+    if not isinstance(decision.get('said'), str) or not decision['said'].strip():
+        raise InputError("A decision needs the owner's own words in said.")
+
+
+def check_keys(value: object, allowed: set, what: str) -> None:
+    """Refuse a misspelled field instead of dropping it silently."""
+    if not isinstance(value, dict):
+        raise InputError(f'Each {what} must be a mapping.')
+    if unknown := sorted(map(str, value.keys() - allowed)):
+        raise InputError(f'Unknown {what} fields: ' + ', '.join(unknown))
+
+
+def required_source_id(item: object, what: str) -> str:
+    sid = item.get('source_id') if isinstance(item, dict) else None
+    if not isinstance(sid, str) or not sid:
+        raise InputError(f'Every {what} needs a source_id.')
+    return sid
+
+
+def check_record(decision: object) -> None:
+    """Check a decision as it is kept in a note or the ledger."""
+    check_choice(decision)
+    real_day(decision.get('decided_on'))
+    if decision.get('used_on') is not None:
+        real_day(decision['used_on'])
+
+
+def keep_stored(stored: dict | None, new: dict) -> dict:
+    """Saying the same thing again, perhaps in a rerun after midnight, keeps the day it was first said."""
+    same = stored and all(stored.get(key) == new.get(key) for key in DECISION_KEYS)
+    return stored if same else new
+
+
+def local_day(now: datetime) -> str:
+    """The owner's calendar date, which is the date kept on decisions and trials."""
+    from zoneinfo import ZoneInfo
+    return now.astimezone(ZoneInfo('America/New_York')).date().isoformat()
+
+
+def one_line(value: object, what: str, limit: int) -> str:
+    if not isinstance(value, str) or len(value.strip().splitlines()) != 1 or len(value.strip()) > limit:
+        raise InputError(f'{what} must be one line of 1 to {limit} characters.')
+    return ' '.join(value.split())
+
+
+def owners_words(value: object, what: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise InputError(f"{what} needs the owner's own words in said.")
+    return value.strip()
+
+
+def checked_decision(raw: dict, now: datetime) -> dict:
+    """Turn a spoken choice into the record kept in the note."""
+    check_choice(raw)
+    decision = {'choice': raw['choice'], 'said': raw['said'].strip(), 'decided_on': local_day(now)}
+    if raw.get('used_on') is not None:
+        decision['used_on'] = real_day(raw['used_on'])
+        if decision['used_on'] > decision['decided_on']:
+            raise InputError('used_on cannot be in the future.')
+    return decision
+
+
+def apply_decision(metadata: dict, decision: dict) -> dict:
+    result = {**copy.deepcopy(metadata), **CHOICES[decision['choice']], 'decision': dict(decision)}
+    # Saying nothing about use must not erase an earlier date.
+    if decision.get('used_on'):
+        result['acted_on'] = decision['used_on']
+    return result
 
 
 def url_hash(url: str) -> str:
@@ -614,6 +819,25 @@ def merge_media_metadata(target: dict, incoming: dict, *, preserve_current: bool
     validate_media_metadata(target)
 
 
+def count_failed_run(entry: dict, run_id: str) -> bool:
+    """Count this run against the save once, and report whether that makes three."""
+    if entry.get('last_counted_run_id') != run_id:
+        entry['ambiguous_failures'] = entry.get('ambiguous_failures', 0) + 1
+        entry['last_counted_run_id'] = run_id
+    return entry['ambiguous_failures'] >= 3
+
+
+def close_unretrieved(entry: dict, run_id: str, evidence: str) -> None:
+    """Give up on a save. One that already has a note was reopened, so only the refresh ends."""
+    if entry.get('note_path'):
+        entry['refresh_requested'] = False  # reconcile_notes then takes the outcome back from the note.
+        return
+    entry.update(outcome='blocked', blocked_reason='retrieval-failed', temporary_reason=None,
+                 refresh_requested=False, evidence=evidence, preparation_run_id=run_id)
+    entry.pop('last_attempt_at', None)
+    entry.pop('screenshots_wanted', None)
+
+
 def apply_result(entry: dict, result: dict, run_id: str) -> dict:
     entry = copy.deepcopy(entry)
     merge_media_metadata(entry, result)
@@ -629,20 +853,61 @@ def apply_result(entry: dict, result: dict, run_id: str) -> dict:
     elif kind == 'blocked' and result.get('blocked_reason') in BLOCKED - {'retrieval-failed'} and result.get('evidence'):
         entry.update(outcome='blocked', blocked_reason=result['blocked_reason'],
                      evidence=result['evidence'], temporary_reason=None, refresh_requested=False)
-    elif kind in REFUSED or (kind == 'ambiguous' and all(
-            result.get(k) is True for k in ('network_usable', 'login_usable', 'source_specific'))):
-        if entry.get('last_counted_run_id') != run_id:
-            entry['ambiguous_failures'] = entry.get('ambiguous_failures', 0) + 1
-            entry['last_counted_run_id'] = run_id
-        if entry['ambiguous_failures'] >= 3:
-            reason = f' (last refusal: {kind})' if kind in REFUSED else ''
-            entry.update(outcome='blocked', blocked_reason='retrieval-failed', temporary_reason=None,
-                         refresh_requested=False,
-                         evidence='Retrieval repeatedly failed across three separate runs' + reason
-                                  + '; this is not a verdict on the content.')
+    elif rule_for(kind).closes == 'three-runs' and count_failed_run(entry, run_id):
+        close_unretrieved(entry, run_id, 'Retrieval repeatedly failed across three separate runs (last refusal: '
+                                         f'{kind}); this is not a verdict on the content.')
     if entry.get('outcome') in TERMINAL:
         entry['preparation_run_id'] = run_id
     return entry
+
+
+def platform_of(entry: dict) -> str | None:
+    """Read the platform from the post's identity or its link's host; never guess it."""
+    prefix = entry['source_id'].partition('-')[0]
+    if prefix in {'instagram', 'tiktok'}:
+        return prefix
+    return next((found for url in entry['source_urls'] if (found := parse_source_url(url)['platform'])), None)
+
+
+def count_proven_failures(cache: dict, attempts: list[dict], run_id: str) -> None:
+    """Count failures that another download on the same platform shows were not ours.
+
+    Updates the cache and the run's attempts, so both show the final outcome.
+    """
+    downloaded = [(platform_of(a), a['source_id']) for a in attempts if a.get('downloaded')]
+    known = entries_by_source(cache)
+    for attempt in attempts:
+        entry = copy.deepcopy(known[attempt['source_id']])
+        if entry.get('outcome') in TERMINAL or rule_for(entry.get('temporary_reason')).closes != 'three-proven-runs':
+            continue
+        platform = platform_of(entry)
+        if platform is None or not any(p == platform and sid != entry['source_id'] for p, sid in downloaded):
+            continue
+        if count_failed_run(entry, run_id):
+            # The count may include refusals, so only this run is known to have had another download.
+            close_unretrieved(entry, run_id, 'Retrieval failed in three separate runs (last failure: '
+                                             f"{entry['temporary_reason']}). In the last run another post from the "
+                                             'same platform downloaded. This is not a verdict on the content.')
+        save_entry(cache, entry)
+        mark = {'downloaded': True} if attempt.get('downloaded') else {}
+        attempt.clear()
+        attempt.update(copy.deepcopy(entry), **mark)
+
+
+def drop_sources(cache: dict, source_ids: set[str], run_id: str) -> dict:
+    """Give up on waiting saves because the owner said to; reports which closed and which kept their note."""
+    known = entries_by_source(cache)
+    if missing := sorted(source_ids - known.keys()):
+        raise InputError('Cannot drop unknown sources: ' + ', '.join(missing))
+    if done := sorted(sid for sid in source_ids if known[sid].get('outcome') in TERMINAL):
+        raise InputError('Cannot drop sources that already have an outcome: ' + ', '.join(done))
+    for sid in source_ids:
+        entry = copy.deepcopy(known[sid])
+        close_unretrieved(entry, run_id, 'Closed by the owner.')
+        entry.update(processed=False, retry_after=None)
+        save_entry(cache, entry)
+    kept = sorted(sid for sid in source_ids if known[sid].get('note_path'))
+    return {'closed': sorted(source_ids - set(kept)), **({'kept_notes': kept} if kept else {})}
 
 
 def reopen_sources(cache: dict, source_ids: set[str], *, reason: str | None = None) -> None:
@@ -673,6 +938,7 @@ def run_batch(selected: list[dict], fetch: Callable, cache: dict, run_id: str,
     persist = persist or (lambda state: None)
     manifest = {'run_id': run_id, 'attempts': [], 'unattempted': [], 'messages': []}
     seen = set()
+    login_walls = 0
     for index, capture in enumerate(selected):
         sid = capture['source_id']
         entry = copy.deepcopy(entries_by_source(cache).get(sid, initial_entry(capture)))
@@ -708,24 +974,30 @@ def run_batch(selected: list[dict], fetch: Callable, cache: dict, run_id: str,
         entry = apply_result(entry, result, run_id)
         if result.get('screenshots_wanted'):
             entry['screenshots_wanted'] = True
-        # Unfinished slide saves take turns, so ten failing ones cannot hold every batch slot. A rate limit
-        # or lost network says nothing about the save, so it keeps the place it had.
-        # A save that has taken a turn keeps taking them, even when a later run never gets as far as its slides.
+        # Unfinished saves take turns, longest wait first, so failing ones cannot hold every batch slot.
+        # A post passed over for slides has not had its turn, whatever its video attempt said.
+        failure = rule_for(result['kind'])
         if entry.get('outcome') in TERMINAL:
             entry.pop('last_attempt_at', None)
             entry.pop('screenshots_wanted', None)
-        elif result.get('slide_attempt', 'last_attempt_at' in entry) and result['kind'] not in {'rate-limit', 'network'}:
+        elif failure.takes_turn and result.get('slide_attempt', True):
             entry['last_attempt_at'] = (now or datetime.now(timezone.utc)).isoformat()
         save_entry(cache, entry)
         if result['kind'] == 'rate-limit' and result.get('retry_after'):
             cache['retry_after'] = result['retry_after']
         persist(cache)
-        manifest['attempts'].append(copy.deepcopy(entry))
-        if result['kind'] in STOP:
+        attempt = copy.deepcopy(entry)
+        if isinstance(result, Downloaded):
+            attempt['downloaded'] = True  # Proof for this run only, so it is never cached.
+        manifest['attempts'].append(attempt)
+        login_walls += failure.stops == 'second'
+        if failure.stops == 'now' or (failure.stops == 'second' and login_walls == 2):
             manifest['unattempted'] = [c['source_id'] for c in selected[index + 1:]]
             if result['kind'] == 'login':
                 manifest['messages'].append(LOGIN_MESSAGE)
             break
+    count_proven_failures(cache, manifest['attempts'], run_id)
+    persist(cache)
     return manifest
 
 
@@ -748,7 +1020,8 @@ def parse_note(text: str) -> dict:
         return result
 
     UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
-    parts = text.split('---\n', 2)
+    # Whole lines only: the owner's quoted words may contain three dashes.
+    parts = re.split(r'^---\n', text, maxsplit=2, flags=re.MULTILINE)
     if len(parts) != 3 or parts[0] != '':
         raise InputError('Note must start with YAML frontmatter delimited by --- lines.')
     try:
@@ -760,8 +1033,15 @@ def parse_note(text: str) -> dict:
     for field in ('saved_at', 'first_published_at', 'processed_at', 'acted_on'):
         if isinstance(metadata.get(field), (datetime, date)):
             metadata[field] = metadata[field].isoformat()
+    if 'decision' in metadata:
+        decision = metadata['decision']
+        check_choice(decision)
+        for field in ('decided_on', 'used_on'):
+            if isinstance(decision.get(field), (datetime, date)):
+                decision[field] = decision[field].isoformat()
+        check_record(decision)
     required = {'source_id', 'source_url', 'saved_at', 'processed_at', 'status',
-                'blocked_reason', 'review', 'acted_on', 'reference_only', 'digest_weeks'}
+                'blocked_reason', 'review', 'acted_on', 'reference_only'}
     if required - metadata.keys():
         raise InputError('Note missing fields: ' + ', '.join(sorted(required - metadata.keys())))
     if metadata['status'] not in TERMINAL or metadata['review'] not in {'new', 'keep', 'skip', 'later'}:
@@ -780,10 +1060,13 @@ def parse_note(text: str) -> dict:
             date.fromisoformat(metadata['acted_on'])
         except (TypeError, ValueError) as exc:
             raise InputError('acted_on must be null or an absolute YYYY-MM-DD date.') from exc
-    if not isinstance(metadata['digest_weeks'], list) or any(not valid_week(w) for w in metadata['digest_weeks']):
-        raise InputError('digest_weeks must be a list of ISO week IDs.')
-    if len(set(metadata['digest_weeks'])) != len(metadata['digest_weeks']):
-        raise InputError('digest_weeks contains duplicates; preserve the note for review.')
+    # Only notes from the retired weekly digest carry this; it stays as history.
+    if 'digest_weeks' in metadata:
+        weeks = metadata['digest_weeks']
+        if not isinstance(weeks, list) or any(not valid_week(w) for w in weeks):
+            raise InputError('digest_weeks must be a list of ISO week IDs.')
+        if len(set(weeks)) != len(weeks):
+            raise InputError('digest_weeks contains duplicates; preserve the note for review.')
     urls = metadata.get('source_urls', [metadata['source_url']])
     if not isinstance(urls, list) or not urls or metadata['source_url'] not in urls:
         raise InputError('source_urls must include the primary original URL.')
@@ -804,6 +1087,8 @@ def read_note(path: Path) -> dict:
         return parse_note(path.read_text(encoding='utf-8'))
     except (OSError, UnicodeError) as exc:
         raise InputError(f'Note unavailable: {path.name}; wait for sync.') from exc
+    except ValueError as exc:  # InputError, or a date that YAML itself cannot build.
+        raise InputError(f'{path.name}: {exc}') from exc
 
 
 # Keep raw notes and full token sets in memory; only short excerpts from matches
@@ -937,10 +1222,12 @@ def visual_candidates(caption: str, transcript: dict, frames: list[dict]) -> lis
     """Normalized leads into the raw evidence. Reserve room for each channel."""
     leads = {}
     seen = {channel: set() for channel in ('caption', 'transcript', 'ocr')}
+    # Every place each lead turns up, counted past the caps that limit the evidence listed.
+    places = {}
 
-    def collect(text, location):
+    def collect(text, location, place):
         channel = location['source']
-        if not isinstance(text, str) or not text or len(seen[channel]) >= 16:
+        if not isinstance(text, str) or not text:
             return
         references = artifact_references(text)
         items = []
@@ -962,12 +1249,13 @@ def visual_candidates(caption: str, transcript: dict, frames: list[dict]) -> lis
             if ref := memory_reference(match[0]):
                 items.append(('domain', urlsplit(ref).hostname))
         for key in items:
+            places.setdefault(key, set()).add(place)
             if key in seen[channel] or len(seen[channel]) >= 16:
                 continue
             seen[channel].add(key)
             leads.setdefault(key, []).append(location)
 
-    collect(caption, {'source': 'caption'})
+    collect(caption, {'source': 'caption'}, 'caption')
     segments = transcript.get('segments')
     if isinstance(segments, list) and any(isinstance(s, dict) and s.get('text') for s in segments):
         for segment in segments:
@@ -976,13 +1264,19 @@ def visual_candidates(caption: str, transcript: dict, frames: list[dict]) -> lis
                 start = segment.get('start')
                 if type(start) in (int, float) and 0 <= start <= 600:
                     location['seconds'] = start
-                collect(segment.get('text'), location)
+                collect(segment.get('text'), location, 'transcript')
     else:
-        collect(transcript.get('text'), {'source': 'transcript'})
-    for frame in frames:
+        collect(transcript.get('text'), {'source': 'transcript'}, 'transcript')
+    for index, frame in enumerate(frames):
+        position = frame_position(frame)
+        # A repo on one slide of a carousel is normal, so only a video frame counts as a doubtful single read.
+        place = index if 'seconds' in position else 'slide'
         for line_number, line in enumerate(frame['lines'], 1):
-            collect(line['text'], {'source': 'ocr', **frame_position(frame), 'line': line_number})
-    return [{'kind': kind, 'value': value, 'evidence': evidence} for (kind, value), evidence in leads.items()]
+            collect(line['text'], {'source': 'ocr', **position, 'line': line_number}, place)
+    return [{'kind': kind, 'value': value, 'evidence': evidence,
+             **({'seen_once': True} if len(places[kind, value]) == 1
+                and type(next(iter(places[kind, value]))) is int else {})}
+            for (kind, value), evidence in leads.items()]
 
 
 def prior_note_summary(path: Path, document: dict) -> dict:
@@ -1034,8 +1328,8 @@ def memory_asset_json(work: Path, sid: str, asset: object, name: str) -> dict:
     return {}
 
 
-def related_prior_notes(entry: dict, index: list[dict], work: Path) -> list[dict]:
-    """Rank exact references first, then informative overlap with a note's subject."""
+def source_text(entry: dict, work: Path) -> str:
+    """The words one prepared source contains: title, caption, transcript and on-screen text."""
     assets = entry['assets']
     sid = entry['source_id']
     transcript = memory_asset_json(work, sid, assets.get('transcript'), 'transcript')
@@ -1043,11 +1337,17 @@ def related_prior_notes(entry: dict, index: list[dict], work: Path) -> list[dict
     ocr = memory_asset_json(work, sid, assets.get('ocr'), 'ocr')
     frames = ocr.get('frames', [])
     if isinstance(frames, list):
-        for frame in frames[:24]:
+        for frame in frames[:FRAME_LIMIT]:
             lines = frame.get('lines', []) if isinstance(frame, dict) else []
             if isinstance(lines, list):
                 parts.extend(line.get('text') for line in lines[:128] if isinstance(line, dict))
-    evidence_text = '\n'.join(t[:65536] for t in parts if isinstance(t, str))
+    return '\n'.join(t[:65536] for t in parts if isinstance(t, str))
+
+
+def related_prior_notes(entry: dict, index: list[dict], work: Path) -> list[dict]:
+    """Rank exact references first, then informative overlap with a note's subject."""
+    sid = entry['source_id']
+    evidence_text = source_text(entry, work)
     linked_repos = frozenset(url for note in index for url in note['linked_repos'])
     refs, terms = memory_signals(evidence_text, linked_repos=linked_repos)
     from collections import Counter
@@ -1073,6 +1373,324 @@ def related_prior_notes(entry: dict, index: list[dict], work: Path) -> list[dict
                    'reason': {'references': sorted(exact)[:5], 'terms': best}}
         ranked.append((-len(exact), -score, summary['source_id'], summary))
     return [row[-1] for row in sorted(ranked)[:5]]
+
+
+# One row per tool across posts, kept beside the inbox, so a decided tool is not brought up again.
+def new_ledger() -> dict:
+    return {'version': 1, 'items': {}, 'trials': {}}
+
+
+def check_row(row: object) -> None:
+    text_or_none = (str, type(None))
+    if not (isinstance(row, dict) and isinstance(row['name'], str) and row['name'].strip()
+            and isinstance(row['job'], str) and isinstance(row['link'], text_or_none)
+            and isinstance(row['finding'], text_or_none) and isinstance(row['sources'], list)
+            and all(isinstance(sid, str) for sid in row['sources']) and isinstance(row['history'], list)):
+        raise ValueError('invalid row')
+    if row['checked_on'] is not None:
+        real_day(row['checked_on'])
+    for decision in row['history'] + ([] if row['decision'] is None else [row['decision']]):
+        check_record(decision)
+
+
+def trial_fields(raw: dict) -> dict:
+    """Check the fields that open a trial, whether they come from a payload or the ledger."""
+    items, minutes = raw.get('items'), raw.get('limit_minutes')
+    if not (isinstance(items, list) and len(items) in (1, 2) and all(isinstance(key, str) for key in items)):
+        raise InputError('A trial needs one or two item keys in items.')
+    if len(set(items)) != len(items):
+        raise InputError('A head-to-head needs two different items.')
+    # bool is a subclass of int, so compare the type itself.
+    if type(minutes) is not int or not 5 <= minutes <= 240:
+        raise InputError('A trial limit_minutes must be a whole number from 5 to 240.')
+    project = one_line(raw.get('project'), 'A trial project', NAME_LIMIT)
+    if '/' in project or '\\' in project or project.startswith(('~', '.')):
+        raise InputError('A trial project is a name, never a path.')
+    return {'question': one_line(raw.get('question'), 'A trial question', QUESTION_LIMIT),
+            'job': one_line(raw.get('job'), 'A trial job', NAME_LIMIT), 'items': list(items),
+            'limit_minutes': minutes, 'success': one_line(raw.get('success'), 'A trial success test', SUCCESS_LIMIT),
+            'project': project, 'said': owners_words(raw.get('said'), 'A trial')}
+
+
+def closing_fields(raw: dict, items: list[str]) -> dict:
+    """Check how a trial of these items ended."""
+    state, winner = raw.get('state'), raw.get('winner')
+    if state not in ('done', 'dropped'):
+        raise InputError('A trial closes as done or dropped.')
+    if winner is not None and (state == 'dropped' or winner not in items):
+        raise InputError("A winner must be one of the trial's item keys, and a dropped trial has none.")
+    return {'state': state, 'result': one_line(raw.get('result'), 'A trial result', RESULT_LIMIT), 'winner': winner}
+
+
+def check_trial(trial: object, rows: dict) -> None:
+    if not isinstance(trial, dict):
+        raise ValueError('invalid trial')
+    fields = trial_fields(trial)
+    real_day(trial['opened_on'])
+    if any(key not in rows for key in fields['items']):
+        raise ValueError('trial of an unknown item')
+    if trial['state'] != 'open':
+        closing_fields({key: trial[key] for key in ('state', 'result', 'winner')}, fields['items'])
+        real_day(trial['closed_on'])
+        owners_words(trial['closed_said'], 'A closed trial')
+
+
+def load_ledger(path: Path) -> tuple[dict, str | None]:
+    """Return the ledger and the text it was read from, which is None when there is no file yet."""
+    unreadable = f'Ledger unreadable: {path}; preserve it and repair it, or wait for sync.'
+    if path.is_symlink():
+        raise InputError(f'Symlinked ledger: {path}; verify vault mapping.')
+    try:
+        text = path.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        # iCloud stands a hidden placeholder in for a file it has not downloaded.
+        if os.path.lexists(path.with_name(f'.{path.name}.icloud')):
+            raise InputError(f'{path.name} is not downloaded yet; let the vault finish syncing, then run again.')
+        return new_ledger(), None
+    except (OSError, UnicodeError) as exc:
+        raise InputError(unreadable) from exc
+    try:
+        ledger = json.loads(text)
+        if ledger['version'] != 1 or not isinstance(ledger['items'], dict) or not isinstance(ledger['trials'], dict):
+            raise ValueError('unknown ledger schema')
+        for row in ledger['items'].values():
+            check_row(row)
+        for trial in ledger['trials'].values():
+            check_trial(trial, ledger['items'])
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise InputError(unreadable) from exc
+    return ledger, text
+
+
+def read_ledger(path: Path) -> dict:
+    return load_ledger(path)[0]
+
+
+def storable(text: str, what: str) -> str:
+    """Refuse text that would fail part way through writing it."""
+    try:
+        text.encode('utf-8')
+    except UnicodeError as exc:
+        raise InputError(f'{what} cannot store this text; remove the broken characters.') from exc
+    return text
+
+
+def ledger_text(ledger: dict) -> str:
+    return storable(json.dumps(ledger, indent=2, ensure_ascii=False) + '\n', 'The ledger')
+
+
+def write_ledger(path: Path, ledger: dict, expected_text: str | None) -> None:
+    if load_ledger(path)[1] != expected_text:
+        raise ConflictError(f'{path.name} changed during this run; left intact. Run the same command again.')
+    atomic_write(path, ledger_text(ledger))
+
+
+def item_key(name: str, link: str | None) -> str:
+    if link is not None:
+        if not (reference := memory_reference(link)):
+            raise InputError(f'Unusable link for {name}: use its public web or GitHub address, or omit link.')
+        return reference
+    slug = re.sub(r'[^\w+#]+', '-', name.casefold()).strip('-')
+    if not slug:
+        raise InputError('An item name needs letters or numbers.')
+    return 'name:' + slug
+
+
+def checked_item(raw: object, now: datetime) -> dict:
+    check_keys(raw, ITEM_KEYS, 'item')
+
+    def line(field):
+        return one_line(raw.get(field), f'An item {field}', NAME_LIMIT)
+
+    item = {'name': line('name'), 'job': line('job'), 'link': raw.get('link'),
+            'source_id': raw.get('source_id'), 'finding': raw.get('finding'),
+            'checked_on': raw.get('checked_on'), 'decision': None}
+    if item['link'] is not None:
+        if not isinstance(item['link'], str):
+            raise InputError('An item link must be text.')
+        item['link'] = item_key(item['name'], item['link'])
+    item_key(item['name'], None)
+    if item['source_id'] is not None:
+        required_source_id(raw, 'item')
+    if item['finding'] is not None and not isinstance(item['finding'], str):
+        raise InputError('An item finding must be text.')
+    if item['checked_on'] is not None:
+        real_day(item['checked_on'])
+    if raw.get('decision') is not None:
+        check_keys(raw['decision'], DECISION_KEYS, 'decision')
+        item['decision'] = checked_decision(raw['decision'], now)
+    return item
+
+
+def item_row(ledger: dict, name: str, link: str | None, batch: list[dict]) -> str:
+    """Find the key of the row an item belongs to, which may be a new one."""
+    rows, by_name = ledger['items'], item_key(name, None)
+    if link:
+        # One GitHub repository can hold several tools, and its address is cut to the repository.
+        if link in rows and item_key(rows[link]['name'], None) != by_name:
+            raise InputError(f'{link} is recorded as {rows[link]["name"]}, not {name}. Use the recorded name if it '
+                             'is the same tool, or leave out the link if it is a different tool at the same address.')
+        # A link found after a name-only mention takes that row over, decision and all.
+        if link not in rows and by_name in rows and not rows[by_name]['link']:
+            links = {item['link'] for item in batch if item['link'] and item_key(item['name'], None) == by_name}
+            links |= {key for key, row in rows.items() if row['link'] and item_key(row['name'], None) == by_name}
+            if len(links) > 1:
+                raise InputError(f'More than one link is called {name}, so the order would pick which one gets the '
+                                 'row recorded by name. First record, on its own, the link that row means.')
+            rows[link] = {**rows.pop(by_name), 'link': link}
+            for trial in ledger['trials'].values():
+                trial['items'] = [link if key == by_name else key for key in trial['items']]
+                if trial.get('winner') == by_name:
+                    trial['winner'] = link
+        return link
+    linked = [key for key, row in rows.items() if row['link'] and item_key(row['name'], None) == by_name]
+    if len(linked) > 1:
+        raise InputError(f'More than one tool is called {name}; give this item its link.')
+    return linked[0] if linked else by_name
+
+
+def merge_items(ledger: dict, items: list[dict], now: datetime) -> dict:
+    """Return the ledger with these sightings and decisions added. The input is left alone."""
+    result = copy.deepcopy(ledger)
+    rows = result['items']
+    decided = {}
+    batch = [checked_item(raw, now) for raw in items]
+    # Linked items go first, so a name-only one is matched against every row this batch knows about.
+    for item in sorted(batch, key=lambda item: item['link'] is None):
+        key = item_row(result, item['name'], item['link'], batch)
+        row = rows.setdefault(key, {'name': item['name'], 'link': item['link'], 'job': item['job'],
+                                    'finding': None, 'checked_on': None, 'sources': [],
+                                    'decision': None, 'history': []})
+        row['job'] = item['job']
+        if item['finding'] is not None:
+            row.update(finding=item['finding'], checked_on=item['checked_on'])
+        elif item['checked_on'] is not None:
+            row['checked_on'] = item['checked_on']
+        if item['source_id'] and item['source_id'] not in row['sources']:
+            row['sources'].append(item['source_id'])
+        if decision := item['decision']:
+            first = decided.setdefault(key, decision)
+            if keep_stored(first, decision) is not first:
+                raise InputError(f'Two decisions for {item["name"]}; record one.')
+            current = keep_stored(row['decision'], decision)
+            if row['decision'] and current is not row['decision']:
+                row['history'].append(row['decision'])
+            row['decision'] = current
+    return result
+
+
+def find_trial(trials: dict, fields: dict) -> str | None:
+    """The id of a stored trial that was opened with exactly these fields."""
+    return next((trial_id for trial_id, trial in trials.items()
+                 if all(trial[key] == fields[key] for key in TRIAL_FIELDS)), None)
+
+
+def open_trial(ledger: dict, raw: dict, now: datetime) -> None:
+    check_keys(raw, {'action', *TRIAL_FIELDS}, 'trial')
+    fields, trials = trial_fields(raw), ledger['trials']
+    if find_trial(trials, fields):
+        return  # A rerun, perhaps after midnight or after the trial was closed.
+    for key in fields['items']:
+        if key not in ledger['items']:
+            raise InputError(f'No ledger item {key}; use the key that --known prints. '
+                             'Adding a link to a tool changes its key to the link.')
+        if ledger['items'][key]['job'].casefold() != fields['job'].casefold():
+            raise InputError(f'{key} does the job "{ledger["items"][key]["job"]}", not "{fields["job"]}".')
+    slug = re.sub(r'[^\w+#]+', '-', fields['question'].casefold()).strip('-')
+    if not slug:
+        raise InputError('A trial question needs letters or numbers.')
+    day = local_day(now)
+    if (trial_id := f'{day}-{slug}') in trials:
+        raise InputError(f'{trial_id} is already recorded with different fields.')
+    trials[trial_id] = {**fields, 'state': 'open', 'opened_on': day}
+
+
+def close_trial(ledger: dict, raw: dict, now: datetime) -> None:
+    check_keys(raw, {'action', 'id', 'state', 'result', 'winner', 'said'}, 'trial')
+    trial_id = raw.get('id')
+    trial = ledger['trials'].get(trial_id) if isinstance(trial_id, str) else None
+    if trial is None:
+        raise InputError(f'No trial {trial_id}.')
+    closed = {**closing_fields(raw, trial['items']), 'closed_said': owners_words(raw.get('said'), 'Closing a trial')}
+    if trial['state'] == 'open':
+        trial.update(closed, closed_on=local_day(now))
+    elif any(trial[key] != value for key, value in closed.items()):
+        raise InputError(f'{trial_id} is already closed differently.')
+
+
+def apply_trials(ledger: dict, trials: list[dict], now: datetime) -> dict:
+    """Return the ledger with these trials opened or closed. The input is left alone."""
+    result = copy.deepcopy(ledger)
+    actions = {'open': open_trial, 'close': close_trial}
+    for raw in trials:
+        action = raw.get('action') if isinstance(raw, dict) else None
+        if action not in tuple(actions):
+            raise InputError('Each trial must be a mapping whose action is open or close.')
+        actions[action](result, raw, now)
+    return result
+
+
+def trial_brief(trial_id: str, ledger: dict) -> str:
+    """What the separate work is given: reviewed fields only, nothing quoted from a post or the owner."""
+    trial = ledger['trials'][trial_id]
+    tools = [ledger['items'][key] for key in trial['items']]
+    return '\n'.join([f'Question: {trial["question"]}', 'Tools:',
+                      *(f'- {row["name"]}: {row["link"]}' if row['link'] else f'- {row["name"]}' for row in tools),
+                      f'Time limit: {trial["limit_minutes"]} minutes', f'Success test: {trial["success"]}',
+                      'Ask before installing anything.'])
+
+
+def open_trials(ledger: dict, now: datetime) -> list[dict]:
+    from datetime import date
+    today = date.fromisoformat(local_day(now))
+    return [{'id': trial_id, 'question': trial['question'],
+             'days_open': (today - date.fromisoformat(trial['opened_on'])).days,
+             # The names let the agent ask about the tools; the keys are what a winner is given as.
+             'items': [{'key': key, 'name': ledger['items'][key]['name']} for key in trial['items']]}
+            for trial_id, trial in ledger['trials'].items() if trial['state'] == 'open']
+
+
+def known_jobs(ledger: dict) -> list[str]:
+    """Each job once, ignoring case as trials and --known do."""
+    return sorted({row['job'].casefold(): row['job'] for row in ledger['items'].values()}.values(), key=str.casefold)
+
+
+def known_items(text: str, ledger: dict) -> list[dict]:
+    """Rows this text mentions by link or whole name, decided ones first when there are too many."""
+    rows = ledger['items'].values()
+    references = artifact_references(text, linked_repos=frozenset(row['link'] for row in rows if row['link']))
+    # A name inside an address belongs to that address, which may be another tool's.
+    words = MEMORY_URL.sub(' ', text)
+
+    def named(name):
+        # Short names are too often ordinary words, so those match by link only.
+        pattern = r'(?<![\w-])' + r'\s+'.join(map(re.escape, name.split())) + r'(?![\w-])'
+        return len(name) >= 4 and re.search(pattern, words, re.IGNORECASE)
+
+    matches = [{'key': key, **copy.deepcopy(row)} for key, row in ledger['items'].items()
+               if row['link'] in references or named(row['name'])]
+    if len(matches) > KNOWN_LIMIT:
+        matches.sort(key=lambda row: row['decision'] is None)
+    return matches[:KNOWN_LIMIT]
+
+
+def shared_rows(text: str, ledger: dict) -> list[dict]:
+    """What --known shows other projects: matches by mention, whole name or job, without the owner's words."""
+    rows = known_items(text, ledger)
+    # Asked for outright, a short name or a job matches even though post text would not be scanned for it.
+    whole = ' '.join(text.split()).casefold()
+    link = '' if ' ' in whole else memory_reference(text.strip())  # Finds zed.dev as well as https://zed.dev.
+    found = {row['key'] for row in rows}
+    rows += [{'key': key, **row} for key, row in ledger['items'].items()
+             if key not in found and (whole in (row['name'].casefold(), row['job'].casefold())
+                                      or (link and row['link'] == link))]
+    shared = []
+    for row in rows:
+        row = {key: value for key, value in row.items() if key != 'history'}
+        if row['decision']:
+            row['decision'] = {key: value for key, value in row['decision'].items() if key != 'said'}
+        shared.append(row)
+    return shared
 
 
 def reconcile_notes(notes_dir: Path, cache: dict, *, prior_index: list[dict] | None = None) -> dict:
@@ -1146,22 +1764,22 @@ def sections_preserved(old: str, new: str) -> bool:
         for name, text in before.items())
 
 
-def safe_write_note(path: Path, text: str, expected_text: str | None) -> None:
+def safe_write_note(path: Path, text: str, expected_text: str | None, *, decision: dict | None = None) -> None:
     """Reject observed conflicts; this is not an iCloud transaction guarantee.
 
     Caller must show the proposed change/summary before updating a user note.
-    Existing human-owned data is immutable through this agent write helper.
+    Existing human-owned data is immutable through this agent write helper,
+    apart from what a decision from the owner sets.
     """
-    proposed = parse_note(text)
+    proposed = parse_note(storable(text, path.name))
     if expected_text is not None:
         previous = parse_note(expected_text)
         old, new = previous['metadata'], proposed['metadata']
-        agent_fields = {'processed_at', 'status', 'blocked_reason', 'digest_weeks', 'source_urls', 'preparation_run_id'} | MEDIA_FIELDS
-        for field, value in old.items():
-            if field not in agent_fields and new.get(field) != value:
+        agent_fields = {'processed_at', 'status', 'blocked_reason', 'source_urls', 'preparation_run_id'} | MEDIA_FIELDS
+        allowed = apply_decision(old, decision) if decision else old
+        for field in dict.fromkeys([*old, *DECISION_FIELDS]):
+            if field not in agent_fields and new.get(field) != allowed.get(field):
                 raise ConflictError(f'Would alter preserved note field: {field}.')
-        if not set(old['digest_weeks']).issubset(new['digest_weeks']):
-            raise ConflictError('Would erase digest history.')
         if any(record not in new.get('media_kind_history', []) for record in old.get('media_kind_history', [])):
             raise ConflictError('Would erase media evidence history.')
         if old.get('media_kind_evidence', {}).get('origin') == 'user-confirmed':
@@ -1176,11 +1794,7 @@ def safe_write_note(path: Path, text: str, expected_text: str | None) -> None:
             raise ConflictError('Note changed during preparation; left intact.')
         atomic_write(path, text)
     else:
-        try:
-            with path.open('x', encoding='utf-8') as handle:
-                handle.write(text)
-        except FileExistsError as exc:
-            raise ConflictError('Note already exists; re-read it instead of overwriting.') from exc
+        create_note(path, text)
 
 
 def valid_week(value: str) -> bool:
@@ -1193,42 +1807,19 @@ def valid_week(value: str) -> bool:
         return False
 
 
-def iso_week(value: datetime) -> str:
-    year, week, _ = value.isocalendar()
-    return f'{year}-W{week:02}'
-
-
-def digest_eligible(note: dict, week: str) -> bool:
-    if not valid_week(week):
-        raise InputError('Invalid ISO week ID.')
-    weeks = set(note.get('digest_weeks', []))
-    return (note['status'] in {'ready', 'partial'} and note['review'] == 'new'
-            and (week in weeks or len(weeks) < 2))
-
-
-def record_digest_week(note: dict, week: str) -> dict:
-    if not digest_eligible(note, week):
-        raise InputError('This note is not eligible for automatic digest resurfacing.')
-    result = copy.deepcopy(note)
-    result['digest_weeks'] = list(dict.fromkeys(result.get('digest_weeks', []) + [week]))
-    return result
-
-
 def kept_pending(note: dict) -> bool:
     return (note['review'] == 'keep' and not note.get('acted_on')
             and note.get('reference_only') is False and note['status'] != 'blocked')
 
 
-def review_counts(notes: list[dict], week: str) -> dict:
+def review_counts(notes: list[dict]) -> dict:
     return {'kept_pending': sum(kept_pending(n) for n in notes),
             'later': sum(n['review'] == 'later' for n in notes),
-            'unreviewed': sum(n['review'] == 'new' for n in notes),
-            'exhausted_unreviewed': sum(n['review'] == 'new' and len(n['digest_weeks']) >= 2
-                                       and week not in n['digest_weeks'] for n in notes)}
+            'unreviewed': sum(n['review'] == 'new' for n in notes)}
 
 
-def note_counts(notes_dir: Path, week: str) -> dict:
-    return review_counts([read_note(path)['metadata'] for path in notes_dir.glob('*.md')], week)
+def note_counts(notes_dir: Path) -> dict:
+    return review_counts([read_note(path)['metadata'] for path in notes_dir.glob('*.md')])
 
 
 def pending_notes(cache: dict) -> list[dict]:
@@ -1263,15 +1854,45 @@ def summarize(captures: list[dict], cache: dict) -> dict:
             'media_kind_conflicts': sum(bool(e.get('media_kind_conflicts')) for e in sources.values())}
 
 
-def atomic_write(path: Path, text: str) -> None:
-    import os
+def write_new(path: Path, text: str) -> None:
+    """Write a file that must not exist yet, and leave nothing behind if that fails."""
+    with path.open('x', encoding='utf-8') as handle:
+        try:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+
+
+def part_path(path: Path) -> Path:
+    """A temporary name beside the file, whose ending keeps it out of notes/*.md."""
     from uuid import uuid4
-    temporary = path.with_name(path.name + '.' + uuid4().hex + '.part')
-    with temporary.open('x', encoding='utf-8') as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
+    return path.with_name(path.name + '.' + uuid4().hex + '.part')
+
+
+def atomic_write(path: Path, text: str) -> None:
+    temporary = part_path(path)
+    write_new(temporary, text)
     temporary.replace(path)
+
+
+def create_note(path: Path, text: str) -> None:
+    """Give a new note its name only once it is whole, and never replace a file that has the name."""
+    temporary = part_path(path)
+    try:
+        write_new(temporary, text)
+        try:
+            os.link(temporary, path)
+        except OSError as exc:
+            if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM}:
+                raise
+            write_new(path, text)  # This disk has no hard links, so only a kill part way can cut the note short.
+    except FileExistsError as exc:
+        raise ConflictError('Note already exists; re-read it instead of overwriting.') from exc
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def write_cache(path: Path, cache: dict) -> None:
@@ -1351,6 +1972,42 @@ def visual_sample_times(duration: float, scenes: list[float]) -> list[float]:
     return sorted(spaced)
 
 
+def scan_times(duration: float) -> list[float]:
+    """One sample per second, at most 180, spread evenly over longer videos."""
+    count = min(SCAN_LIMIT, math.ceil(duration))
+    return [duration * i / count for i in range(count)]
+
+
+def confident_words(item: dict) -> set[str]:
+    return {word for line in item['lines'] if line['confidence'] >= 0.5
+            for word in re.findall(r'[^\W\d_]{4,}', line['text'].lower())}
+
+
+def frames_worth_adding(base: list[set[str]], scan: list[set[str]],
+                        limit: int = SCAN_FRAME_LIMIT) -> list[int]:
+    """Indexes of the scan frames that show the most text the other frames missed, in time order."""
+    # A word counts only if the frame before or after also has it, which removes most misreads.
+    confirmed = [words & set().union(*scan[max(i - 1, 0):i], *scan[i + 1:i + 2]) for i, words in enumerate(scan)]
+    covered = set().union(*base)
+    chosen = []
+    while confirmed and len(chosen) < limit:
+        best = max(range(len(confirmed)), key=lambda i: len(confirmed[i] - covered))
+        if len(confirmed[best] - covered) < 4:
+            break
+        chosen.append(best)
+        covered |= confirmed[best]
+    # A card on screen for about a second lands in one scan frame, so no neighbor confirms it.
+    # A chosen frame's whole text is in the evidence, confirmed or not.
+    seen = set().union(*base, *(scan[i] for i in chosen))
+    while scan and len(chosen) < limit:
+        best = max(range(len(scan)), key=lambda i: len(scan[i] - seen))
+        if len(scan[best] - seen) < CARD_WORDS:
+            break
+        chosen.append(best)
+        seen |= scan[best]
+    return sorted(chosen)
+
+
 # ffmpeg's showinfo logs both a header and one line per frame. Only frame lines carry evidence times.
 SHOWINFO_PTS = re.compile(r'\[Parsed_showinfo_[^\]]+\]\s+n:\s*\d+\s+pts:\s*-?\d+\s+pts_time:([0-9.eE+-]+)\s')
 # Probe only the local video containers accepted by the downloader, never playlists or network inputs.
@@ -1419,20 +2076,117 @@ def prepare_visual_text(media: Path, directory: Path, duration: float, deadline:
         frames.append({'seconds': actual, 'path': str(frame)})
     if not frames:
         raise InputError('No time-aligned video frame could be decoded.')
-    return frames, read_frames(frames, directory, deadline, caption, transcript, helper, gaps)
+    report = ocr_images(frames, helper, timeout=180, directory=directory, deadline=deadline)
+    frames = add_closer_frames(common, media, directory, duration, deadline, helper, frames, report, gaps)
+    return frames, write_ocr_report(report, frames, directory, deadline, caption, transcript, gaps)
+
+
+def add_closer_frames(common: list[str], media: Path, directory: Path, duration: float, deadline: float,
+                      helper: Path, frames: list[dict], report: dict, gaps: list[str]) -> list[dict]:
+    """Add the scan frames whose text the normal frames missed, with what was already read from them.
+
+    Returns all frames in time order and keeps report['frames'] aligned with them. A scan that
+    fails on its own leaves both as they were and records the gap.
+    """
+    folder = directory / 'text-scan'
+    if folder.is_symlink():
+        raise InputError('Unsafe scan folder.')
+    if folder.exists():
+        shutil.rmtree(folder)  # Left by an interrupted run.
+    folder.mkdir()
+    try:
+        try:
+            scanned, items = scan_video(common, media, folder, duration, deadline, helper)
+        except VisionSetupError:
+            raise
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            # The source's own deadline and disk limit still stop it; only the output cap is the scan's.
+            if isinstance(exc, BudgetExceeded) and exc.kind != 'metadata-output-limit':
+                raise
+            gaps.append(SCAN_GAP)
+            return frames
+        pairs = list(zip(frames, report['frames']))
+        times = {frame['seconds'] for frame in frames}
+        moved = []
+        try:
+            for index in frames_worth_adding([confident_words(item) for item in report['frames']],
+                                             [confident_words(item) for item in items]):
+                frame = scanned[index]
+                if frame['seconds'] in times:
+                    continue
+                times.add(frame['seconds'])
+                kept = directory / Path(frame['path']).name
+                if kept.is_symlink():
+                    raise InputError('Unsafe frame destination.')
+                Path(frame['path']).replace(kept)
+                moved.append(kept)
+                pairs.append(({**frame, 'path': str(kept)}, items[index]))
+        except OSError:
+            for path in moved:
+                path.unlink(missing_ok=True)
+            gaps.append(SCAN_GAP)
+            return frames
+        pairs.sort(key=lambda pair: pair[0]['seconds'])
+        report['frames'] = [item for _, item in pairs]
+        return [frame for frame, _ in pairs]
+    finally:
+        shutil.rmtree(folder)
+
+
+def scan_video(common: list[str], media: Path, folder: Path, duration: float, deadline: float,
+               helper: Path) -> tuple[list[dict], list[dict]]:
+    """One pass over the video at scan_times' spacing: each image, its real time and the text on it."""
+    ends = time.monotonic() + SCAN_SECONDS
+
+    def options(cmd):
+        remaining = ends - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(cmd, SCAN_SECONDS)
+        # The folder is inside the source's directory, so its images count toward the disk limit.
+        return {'timeout': remaining, 'directory': folder.parent, 'deadline': deadline, 'check': True}
+
+    times = scan_times(duration)
+    step = times[1] if len(times) > 1 else duration
+    # The first decoded frame of each step, so sparse or uneven frame rates cannot make the samples drift.
+    bucket = f'floor({{}}/{step:.6f}+0.001)'
+    select = f"select='isnan(prev_selected_t)+gt({bucket.format('t')},{bucket.format('prev_selected_t')})'"
+    cmd = common + ['-i', str(media), '-map', '0:v:0', '-an', '-vf', f'{select},scale=720:-2,showinfo',
+                    '-frames:v', str(len(times)), '-fps_mode', 'passthrough', '-q:v', '2',
+                    str(folder / 'visual-scan-%03d.jpg')]
+    stamps = [float(value) for value in SHOWINFO_PTS.findall(bounded_run(cmd, **options(cmd)).stderr)]
+    images = sorted(folder.glob('visual-scan-*.jpg'))
+    if (not images or len(images) > len(stamps)
+            or not all(math.isfinite(second) and second >= 0 for second in stamps)):
+        raise ValueError('no scan images or unverified scan times')
+    frames = [{'seconds': second, 'path': str(image)} for second, image in zip(stamps, images)]
+    items = []
+    for start in range(0, len(frames), OCR_BATCH):
+        batch = frames[start:start + OCR_BATCH]
+        items += ocr_images(batch, helper, **options([str(helper)]))['frames']
+    return frames, items
+
+
+def ocr_images(frames: list[dict], helper: Path, **options) -> dict:
+    """Run the local helper over some images and check what it returns."""
+    try:
+        worker = bounded_run([str(helper), *[frame['path'] for frame in frames]], **options)
+    except OSError as exc:
+        raise VisionSetupError('Local OCR helper unavailable; see docs/setup.md.') from exc
+    if worker.returncode:
+        raise VisionSetupError('Local OCR helper unavailable; see docs/setup.md.')
+    return checked_ocr_report(worker.stdout, frames)
 
 
 def read_frames(frames: list[dict], directory: Path, deadline: float, caption: str, transcript: dict,
                 helper: Path, gaps: list[str]) -> Path:
     """OCR the prepared images and write the report that binds each one to its position."""
-    try:
-        worker = bounded_run([str(helper), *[frame['path'] for frame in frames]], timeout=180,
-                             directory=directory, deadline=deadline)
-    except OSError as exc:
-        raise VisionSetupError('Local OCR helper unavailable; see docs/setup.md.') from exc
-    if worker.returncode:
-        raise VisionSetupError('Local OCR helper unavailable; see docs/setup.md.')
-    report = checked_ocr_report(worker.stdout, frames)
+    report = ocr_images(frames, helper, timeout=180, directory=directory, deadline=deadline)
+    return write_ocr_report(report, frames, directory, deadline, caption, transcript, gaps)
+
+
+def write_ocr_report(report: dict, frames: list[dict], directory: Path, deadline: float, caption: str,
+                     transcript: dict, gaps: list[str]) -> Path:
+    """Bind each image's text to its position and hash, then save the report."""
     for item, frame in zip(report['frames'], frames):
         with Path(frame['path']).open('rb') as stream:
             item['image_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -1462,7 +2216,7 @@ def verify_visual_evidence(assets: dict, sid: str, work: Path, deadline: float |
         frames = assets['frames']
         if (ocr.name != 'ocr.json' or ocr.resolve() != ocr or not ocr.is_file()
                 or ocr.parent.parent != work.resolve() / 'assets' / sid
-                or not isinstance(frames, list) or not 1 <= len(frames) <= 24):
+                or not isinstance(frames, list) or not 1 <= len(frames) <= FRAME_LIMIT):
             raise ValueError('invalid OCR receipt')
         check_source_budget(ocr.parent, deadline=deadline)
         raw = ocr.read_bytes()
@@ -1597,6 +2351,11 @@ class PublicInstagramAdapter:
             return False
 
     def prepare(self, capture: dict) -> dict:
+        self.downloaded = False
+        result = self._prepare(capture)
+        return Downloaded(result) if self.downloaded else result
+
+    def _prepare(self, capture: dict) -> dict:
         if self.deadline is None:
             self.deadline = time.monotonic() + 900
         sid = capture['source_id']
@@ -1642,7 +2401,8 @@ class PublicInstagramAdapter:
             # Receipt is written only after the downloader has returned success;
             # merely finding a partial media file is not proof of completion.
             downloaded = directory / 'download-complete.json'
-            if not downloaded.exists():
+            fetching = not downloaded.exists()
+            if fetching:
                 download = bounded_run(self.download_command(metadata, directory),
                                        text=True, timeout=180, deadline=self.deadline,
                                        directory=directory, media_limit=100 * 1024**2)
@@ -1652,6 +2412,7 @@ class PublicInstagramAdapter:
                 atomic_write(downloaded, json.dumps({'source_id': sid}))
             media = next((directory / f'media.{ext}' for ext in ('mp4', 'webm', 'mkv')
                           if (directory / f'media.{ext}').is_file()), None)
+            self.downloaded = fetching and media is not None
             if self.platform == 'tiktok':
                 candidates = list(directory.glob('media.*'))
                 expected = {media.name} if media else set()
@@ -1883,6 +2644,22 @@ def changed_screenshots_message(sid: str, queued: bool) -> str:
         'The save is no longer in inbox.md, so save the post again, then run process.py before publishing.')
 
 
+def days_waiting(entry: dict, now: datetime) -> int:
+    return max(0, (now - timestamp(entry['saved_at'])).days)
+
+
+def waiting_saves(cache: dict, now: datetime) -> list[dict]:
+    """List every unfinished save that has been tried, longest wait first, with what to do about it."""
+    tried = [entry for entry in entries_by_source(cache).values()
+             if entry.get('outcome') not in TERMINAL and entry.get('attempted')]
+    rows = []
+    for entry in sorted(tried, key=lambda e: timestamp(e['saved_at'])):
+        reason = entry.get('temporary_reason') or 'never-attempted'
+        rows.append({'source_id': entry['source_id'], 'saved_at': entry['saved_at'],
+                     'days_waiting': days_waiting(entry, now), 'reason': reason, 'advice': rule_for(reason).advice})
+    return rows
+
+
 def waiting_slides(cache: dict, slides_root: Path, now: datetime) -> list[dict]:
     """List the unfinished saves that screenshots can help, oldest first. The folder is None if there is none."""
     rows = []
@@ -1896,7 +2673,7 @@ def waiting_slides(cache: dict, slides_root: Path, now: datetime) -> list[dict]:
         if folder is None and not entry.get('screenshots_wanted'):
             continue
         rows.append({'source_id': sid, 'saved_at': entry['saved_at'],
-                     'days_waiting': max(0, (now - timestamp(entry['saved_at'])).days),
+                     'days_waiting': days_waiting(entry, now),
                      'reason': entry.get('temporary_reason') or 'never-attempted',
                      'folder': str(folder.absolute()) if folder else None})
     return sorted(rows, key=lambda row: timestamp(row['saved_at']))
@@ -1976,9 +2753,10 @@ class InstagramSlideAdapter:
             frames, videos, expected = fetched_frames(data, directory)
         except (OSError, ValueError, KeyError, TypeError):
             return {'kind': 'local-preparation-error'}
-        return self.finish(sid, directory, frames, caption=data['caption'], expected=expected, source='fetched',
-                           media_kind='mixed' if videos else 'image' if expected == 1 else 'carousel',
-                           gaps=[f'Slide {n} is a video and was not read.' for n in videos], extra={})
+        result = self.finish(sid, directory, frames, caption=data['caption'], expected=expected, source='fetched',
+                             media_kind='mixed' if videos else 'image' if expected == 1 else 'carousel',
+                             gaps=[f'Slide {n} is a video and was not read.' for n in videos], extra={})
+        return Downloaded(result) if frames else result
 
     def offer_folder(self, capture: dict) -> Path | None:
         """Make the folder a user can drop screenshots into, without touching one that exists."""
@@ -2178,9 +2956,8 @@ class MediaAdapter:
             return self._attempt(self.instagram.prepare, capture)
 
         def slide_result(result, asked=True):
-            # The kind alone does not say which path failed, and only slide saves take turns in the queue.
-            # A save that was passed over has not had its turn.
-            return result if result['kind'] in {'ready', 'partial'} else {**result, 'slide_attempt': asked}
+            # A save passed over for slides has not had its turn, and the kind alone does not say so.
+            return result if result['kind'] in {'ready', 'partial'} else type(result)(result, slide_attempt=asked)
 
         if (supplied := self.slides.from_folder(capture)) is not None:
             return slide_result(supplied)
@@ -2219,7 +2996,7 @@ class MediaAdapter:
                          and not slides['kind'].startswith('local-'))
         if result == unavailable or (slides_failed and result['kind'] not in {'ready', 'partial'}):
             self.slides.offer_folder(capture)
-            result = {**result, 'screenshots_wanted': True}  # Listed for the owner even if no folder could be made.
+            result = type(result)(result, screenshots_wanted=True)  # Listed for the owner even if no folder could be made.
         return slide_result(result, asked=not skipped)
 
 
@@ -2234,8 +3011,13 @@ def checked_existing(path: Path, expected: str | None) -> str | None:
     return None
 
 
-def render_note(metadata: dict, title: str, sections: dict, previous: str | None = None) -> str:
+def note_document(metadata: dict, body: str) -> str:
     import yaml
+    text = '---\n' + yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True) + '---\n' + body
+    return storable(text, f'The note for {metadata["source_id"]}')
+
+
+def render_note(metadata: dict, title: str, sections: dict, previous: str | None = None) -> str:
     if '\n' in title:
         raise InputError('Note title must be one line.')
     body = '# ' + title + '\n\n'
@@ -2246,67 +3028,98 @@ def render_note(metadata: dict, title: str, sections: dict, previous: str | None
         if not body.endswith('\n'):
             body += '\n'  # A note may end without one, and its last section need not be written last.
         body += protected.get(heading, f'## {heading}\n\n{sections.get(key, "")}\n\n')
-    return '---\n' + yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True) + '---\n' + body
+    return note_document(metadata, body)
 
 
-def digest_note_link(path: Path, document: dict) -> str:
-    heading = re.search(r'^# (.+)$', document['body'], re.MULTILINE)
-    title = ' '.join((heading[1] if heading else path.stem).splitlines())
-    title = title.replace('|', '—').replace('[', '').replace(']', '')
-    if any(c in path.stem for c in '#^|[]\r\n'):
-        return f'[{title}](notes/{quote(path.name, safe="")})'
-    return f'[[notes/{path.stem}|{title}]]'
+def finished_write(before: str, text: str) -> bool:
+    """Tell whether a note already holds what would be written, apart from when it was processed."""
+    old, new = parse_note(before), parse_note(text)
+    for note in (old, new):
+        note['metadata'].pop('processed_at')
+    return (old['metadata'], old['body']) == (new['metadata'], new['body'])
 
 
-def digest_status(documents: dict, week: str, captures: list[dict] | None, cache: dict) -> list[str]:
-    reviews = review_counts([doc['metadata'] for _, doc in documents.values()], week)
-    kept = f"{reviews['kept_pending']} kept pending"
-    if 0 < reviews['kept_pending'] <= 5:
-        links = [digest_note_link(path, doc) for path, doc in sorted(documents.values(), key=lambda pair: pair[0])
-                 if kept_pending(doc['metadata'])]
-        kept += ' (' + ', '.join(links) + ')'
-    queue = summarize(captures or [], cache)
-    waiting = 'Waiting count unavailable (no capture snapshot).'
-    if captures is not None:
-        reasons = queue['waiting_reasons']
-        waiting = f"{queue['waiting']} waiting"
-        if reasons:
-            waiting += ' (' + ', '.join(f'{count} {reason}' for reason, count in sorted(reasons.items())) + ')'
-        waiting += '.'
-        if 'login' in reasons:
-            waiting += ' ' + LOGIN_MESSAGE
-    share = queue['carousel_share_known_media']
-    media = 'Carousel share unavailable (no known media types).'
-    if share is not None:
-        media = (f"Carousel or mixed posts account for {queue['carousel_sources']} of "
-                 f"{queue['known_media_sources']} known media sources ({share:.1%}).")
-    return ['## Status', '',
-            f"- {kept}, {reviews['later']} later, {reviews['exhausted_unreviewed']} unreviewed after two digest weeks.",
-            f"- {waiting}", f"- {queue['blocked']} blocked ({queue['not_video']} not-video).", f'- {media}', '']
+def read_notes(notes_dir: Path) -> dict:
+    documents = {}
+    for path in notes_dir.glob('*.md'):
+        document = read_note(path)
+        sid = document['metadata']['source_id']
+        if sid in documents:
+            raise ConflictError(f'Multiple notes for {sid}; leave them intact and reconcile manually.')
+        documents[sid] = (path, document)
+    return documents
 
 
-def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, captures: list[dict] | None = None,
-                   *, work: Path | None = None) -> dict:
+def payload_items(payload: dict) -> list[dict]:
+    items = payload.get('items', [])
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise InputError('items must be a list of mappings.')
+    return items
+
+
+def payload_trials(payload: dict) -> list[dict]:
+    trials = payload.get('trials', [])
+    if not isinstance(trials, list) or not all(isinstance(trial, dict) for trial in trials):
+        raise InputError('trials must be a list of mappings.')
+    return trials
+
+
+def stage_items(vault: Path, items: list[dict], trials: list[dict], now: datetime,
+                note_ids: set) -> tuple[Callable[[], None], dict]:
+    """Check the ledger items and trials before any write.
+
+    Returns the write to make once the notes are done, and what to report about it.
+    """
+    if not (items or trials):
+        return (lambda: None), {}
+    path = vault / 'ledger.json'
+    ledger, text = load_ledger(path)
+    merged = apply_trials(merge_items(ledger, items, now), trials, now)
+    ledger_text(merged)  # A ledger that could not be written must stop the run before any note is.
+    for item in items:
+        if item.get('source_id') is not None and item['source_id'] not in note_ids:
+            raise InputError(f'No note for {item["source_id"]}.')
+
+    def commit():
+        if merged != ledger:
+            write_ledger(path, merged, text)
+
+    report = {'items_recorded': len(items)} if items else {}
+    if trials:
+        report['trials_recorded'] = len(trials)
+    opened = dict.fromkeys(find_trial(merged['trials'], trial_fields(raw))
+                           for raw in trials if raw['action'] == 'open')
+    # An old file run again must not hand out the brief of a trial that has since been closed.
+    if still_open := [trial_id for trial_id in opened if merged['trials'][trial_id]['state'] == 'open']:
+        report['opened_trials'] = [{'id': trial_id, 'brief': trial_brief(trial_id, merged)}
+                                   for trial_id in still_open]
+    return commit, report
+
+
+def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, work: Path | None = None) -> dict:
     """Publish a trusted agent-authored review, never a source-supplied bundle.
 
-    Preconditions for all paths are checked before writing any note. Digest history
-    is written to notes first, so interrupted publication can be safely regenerated.
+    Preconditions for all notes are checked before writing any of them.
     """
-    from zoneinfo import ZoneInfo
-    week = iso_week(now.astimezone(ZoneInfo('America/New_York')))
+    check_keys(bundle, BUNDLE_KEYS, 'bundle')
+    if bundle.get('digest'):
+        raise InputError('The weekly digest was retired; remove "digest" from the bundle.')
     notes_dir = vault / 'notes'
-    digest_path = vault / 'digest.md'
-    if captures is None and (vault / 'inbox.md').exists():
-        captures = read_snapshot(vault / 'inbox.md')
-    digest_before = checked_existing(digest_path, bundle.get('digest_expected_sha256'))
-    requested = bundle.get('digest', [])
-    if len(requested) > 3 or len({d['source_id'] for d in requested}) != len(requested):
-        raise InputError('Digest must contain at most three distinct sources.')
+    if (vault / 'inbox.md').exists():
+        read_snapshot(vault / 'inbox.md')  # A sync failure must stop the publish before any note is written.
+    items, trials = payload_items(bundle), payload_trials(bundle)
+    for item in items:
+        required_source_id(item, 'item')
+    decisions = {}
+    for item in bundle.get('notes', []):
+        sid = required_source_id(item, 'note')
+        check_keys(item, NOTE_KEYS, 'note')
+        if item.get('decision') is not None:
+            if isinstance(item['decision'], dict):
+                check_keys(item['decision'], DECISION_KEYS, 'decision')
+            decisions[sid] = checked_decision(item['decision'], now)
     entries = entries_by_source(cache)
-    documents, writes = {}, {}
-    for path in notes_dir.glob('*.md'):
-        doc = read_note(path)
-        documents[doc['metadata']['source_id']] = (path, doc)
+    writes = {}
     seen = set()
     for item in bundle.get('notes', []):
         sid = item['source_id']
@@ -2321,7 +3134,17 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, captur
         path = Path(entry['note_path']) if entry.get('note_path') else notes_dir / f'{sid}.md'
         if path.resolve().parent != notes_dir.resolve():
             raise ConflictError('Note destination is outside the configured notes directory.')
-        before = checked_existing(path, item.get('expected_sha256'))
+        conflict = None
+        try:
+            before = checked_existing(path, item.get('expected_sha256'))
+        except ConflictError as exc:
+            if not path.exists():
+                raise
+            before, conflict = path.read_text(encoding='utf-8'), exc
+            try:
+                parse_note(before)
+            except InputError:
+                raise exc  # Not a note at all, so it cannot be this bundle's own finished write.
         if before:
             metadata = copy.deepcopy(parse_note(before)['metadata'])
             # Older notes lack this field; their current processed_at is the best record.
@@ -2330,47 +3153,74 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, captur
             metadata = {'source_id': sid, 'source_url': entry['source_urls'][0],
                         'source_urls': entry['source_urls'], 'saved_at': entry['saved_at'],
                         'first_published_at': now.isoformat(), 'review': 'new', 'acted_on': None,
-                        'reference_only': False, 'digest_weeks': []}
+                        'reference_only': False}
         metadata.update(processed_at=now.isoformat(), status=entry['outcome'],
                         blocked_reason=entry.get('blocked_reason'), preparation_run_id=entry['preparation_run_id'])
         merge_media_metadata(metadata, entry)
         metadata['source_urls'] = list(dict.fromkeys(metadata.get('source_urls', [metadata['source_url']]) + entry['source_urls']))
+        if sid in decisions:
+            decisions[sid] = keep_stored(metadata.get('decision'), decisions[sid])
+            metadata = apply_decision(metadata, decisions[sid])
         text = render_note(metadata, item['title'], item, before)
-        document = parse_note(text)
-        writes[sid] = (path, before, text)
-        documents[sid] = (path, document)
-    for item in requested:
-        sid = item['source_id']
+        parse_note(text)
+        if conflict is None:
+            writes[sid] = (path, before, text)
+        elif not finished_write(before, text):
+            raise conflict  # Anything but an interrupted run's own finished write stays a conflict.
+    note_ids = seen | (read_notes(notes_dir).keys() if items else set())
+    commit_ledger, report = stage_items(vault, items, trials, now, note_ids)
+    for sid, (path, before, after) in writes.items():
+        safe_write_note(path, after, before, decision=decisions.get(sid))
+    commit_ledger()
+    return {'notes_written': len(writes), 'decisions_recorded': len(writes.keys() & decisions.keys()), **report}
+
+
+def record_decisions(payload: dict, vault: Path, now: datetime) -> dict:
+    """Record the owner's choices on published notes, leaving each body as it is, and on ledger items and trials.
+
+    Every decision, item, trial and note hash is checked before the first write.
+    """
+    if not isinstance(payload, dict):
+        raise InputError('Provide a nonempty list of decisions, items or trials.')
+    check_keys(payload, DECIDE_KEYS, 'decide file')
+    entries, items, trials = payload.get('decisions', []), payload_items(payload), payload_trials(payload)
+    if (not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries)
+            or not (entries or items or trials)):
+        raise InputError('Provide a nonempty list of decisions, items or trials.')
+    decisions = []
+    for entry in entries:
+        required_source_id(entry, 'decision')
+        check_keys(entry, DECISION_KEYS | {'source_id', 'expected_sha256'}, 'decision')
+        decisions.append(checked_decision(entry, now))
+    notes_dir = vault / 'notes'
+    documents = read_notes(notes_dir)
+    writes, seen = [], set()
+    for entry, decision in zip(entries, decisions):
+        sid = entry['source_id']
+        if sid in seen:
+            raise InputError(f'Two decisions for {sid}; record one.')
+        seen.add(sid)
         if sid not in documents:
-            raise InputError('Digest source has no note.')
-        path, note = documents[sid]
-        updated = record_digest_week(note['metadata'], week)
-        import yaml
-        after = '---\n' + yaml.safe_dump(updated, sort_keys=False, allow_unicode=True) + '---\n' + note['body']
-        before = writes[sid][1] if sid in writes else note['text']
-        writes[sid] = (path, before, after)
-        documents[sid] = (path, {**note, 'text': after, 'metadata': updated})
-    lines = [f'# ReelInbox — {week}', '', 'Up to three items worth your attention. Decisions live in the source notes.', '']
-    for item in requested:
-        path, document = documents[item['source_id']]
-        lines += [f'## {digest_note_link(path, document)}', '', f"{item['benefit']}", '',
-                  f"**Effort / prerequisite:** {item['effort']}", '',
-                  f"**Uncertainty:** {item['uncertainty']}", '', f"**Next action:** {item['next_action']}", '']
-    if not requested:
-        lines += ['No new recommendations in this digest.', '']
-    lines += digest_status(documents, week, captures, cache)
-    for path, before, after in writes.values():
-        safe_write_note(path, after, before)
-    # Re-check the digest after note writes. On conflict, preserve it; week updates
-    # are idempotent and a later agent can regenerate without another appearance.
-    checked_existing(digest_path, bundle.get('digest_expected_sha256'))
-    text = '\n'.join(lines)
-    if digest_before is None:
-        with digest_path.open('x', encoding='utf-8') as handle:
-            handle.write(text)
-    else:
-        atomic_write(digest_path, text)
-    return {'notes_written': len(writes), 'digest_items': len(requested), 'week': week}
+            raise InputError(f'No note for {sid}.')
+        path, document = documents[sid]
+        if path.resolve().parent != notes_dir.resolve():
+            raise ConflictError('Note destination is outside the configured notes directory.')
+        decision = keep_stored(document['metadata'].get('decision'), decision)
+        metadata = apply_decision(document['metadata'], decision)
+        try:
+            before = checked_existing(path, entry.get('expected_sha256'))
+        except ConflictError:
+            if metadata == document['metadata']:
+                continue  # An interrupted run already wrote this one.
+            raise
+        text = note_document(metadata, document['body'])
+        parse_note(text)
+        writes.append((path, text, before, decision))
+    commit_ledger, report = stage_items(vault, items, trials, now, set(documents))
+    for path, text, before, decision in writes:
+        safe_write_note(path, text, before, decision=decision)
+    commit_ledger()
+    return {'decisions_recorded': len(writes), **report}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2382,17 +3232,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--notes', type=Path, help='Explicit existing source-note directory (read only in preview).')
     parser.add_argument('--work-dir', type=Path, default=Path(__file__).resolve().parent / '.work')
     parser.add_argument('--config', type=Path, help='Local JSON with absolute vault and model paths; defaults to WORK/config.json.')
-    parser.add_argument('--publish', type=Path, help='Publish an agent-reviewed JSON bundle with note/digest preconditions.')
+    parser.add_argument('--publish', type=Path, help='Publish an agent-reviewed JSON bundle with note preconditions.')
+    parser.add_argument('--decide', type=Path, help="Record the owner's decisions on published notes from a JSON file.")
+    parser.add_argument('--known', metavar='TEXT', help='Print ledger rows that TEXT names, or whose job it is. Read only.')
     parser.add_argument('--transcribe', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--fetch-slides', metavar='CODE', help=argparse.SUPPRESS)
     parser.add_argument('--model', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--output', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--reopen', action='append', default=[], metavar='SOURCE_ID', help='Explicitly reset a source retry allowance.')
+    parser.add_argument('--drop', action='append', default=[], metavar='SOURCE_ID',
+                        help='Close a waiting save because the owner said to.')
     args = parser.parse_args(argv)
     # An empty code is still a request for the worker, not for a full run.
     fetching = args.fetch_slides is not None
-    if sum(bool(mode) for mode in (args.preview, args.publish, args.transcribe, fetching)) > 1:
-        parser.error('--preview, --publish, --transcribe and --fetch-slides are mutually exclusive.')
+    asking = args.known is not None
+    if sum(bool(mode) for mode in (args.preview, args.publish, args.decide, asking, args.transcribe, fetching)) > 1:
+        parser.error('--preview, --publish, --decide, --known, --transcribe and --fetch-slides are mutually exclusive.')
+    if args.drop and (args.reopen or any((args.preview, args.publish, args.decide, asking, args.transcribe, fetching))):
+        parser.error('--drop cannot be combined with another mode or --reopen.')
+    if args.reopen and (args.decide or asking):
+        parser.error(f"{'--decide' if args.decide else '--known'} cannot be combined with --reopen.")
     if args.preview and (not args.inbox or not args.notes):
         parser.error('--preview requires --inbox and --notes; no vault path is assumed.')
     try:
@@ -2418,7 +3277,9 @@ def main(argv: list[str] | None = None) -> int:
             if not config_path.is_file():
                 raise InputError('Live retrieval is not enabled without local configuration; see docs/setup.md.')
             config = json.loads(config_path.read_text())
-            vault, model = Path(config['vault']), Path(config['model'])
+            # Recording, looking up or dropping transcribes nothing, so it needs no model.
+            vault = Path(config['vault'])
+            model = None if args.decide or asking or args.drop else Path(config['model'])
             provider = config.get('agent_provider')
             if provider is not None and (not isinstance(provider, str) or not provider.strip()):
                 raise InputError('agent_provider must be a nonempty name, or omitted.')
@@ -2426,37 +3287,55 @@ def main(argv: list[str] | None = None) -> int:
             provider_line = ('Transcripts, OCR text and verification frames read by the triage agent are sent to '
                              + (provider.strip() if provider else "the reviewing agent's provider "
                                 '(set agent_provider in config.json to name it)') + '.')
-            if not vault.is_absolute() or not vault.is_dir() or not model.is_absolute():
+            if not vault.is_absolute() or not vault.is_dir() or (model and not model.is_absolute()):
                 raise InputError('Configure absolute, verified vault and model paths.')
-            if not (model / 'config.json').is_file() or not any((model / f).is_file() for f in ('weights.safetensors', 'weights.npz')):
+            if model and (not (model / 'config.json').is_file() or not any((model / f).is_file() for f in ('weights.safetensors', 'weights.npz'))):
                 raise InputError('Turbo model unavailable; restore the configured local model. No automatic download.')
+            if asking:
+                if not args.known.strip():
+                    raise InputError('--known needs a tool name, link or job.')
+                ledger = read_ledger(vault / 'ledger.json')
+                print(json.dumps({'mode': 'known', 'items': shared_rows(args.known, ledger),
+                                  'jobs': known_jobs(ledger)}, indent=2, ensure_ascii=False))
+                return 0
             args.inbox, args.notes = vault / 'inbox.md', vault / 'notes'
             read_snapshot(args.inbox)  # Do not create lookalike vaults on sync failure.
-            args.notes.mkdir(exist_ok=True)
+            if not args.decide:
+                args.notes.mkdir(exist_ok=True)
         args.work_dir.mkdir(parents=True, exist_ok=True)
         with run_lock(args.work_dir / 'process.lock'):
             captures = read_snapshot(args.inbox)
-            prior_index = None if args.preview or args.publish else []
+            prior_index = None if args.preview or args.publish or args.decide or args.drop else []
+            # Read before retrieval, so a damaged ledger stops the run before any work is spent.
+            ledger = None if prior_index is None else read_ledger(vault / 'ledger.json')
             state = reconcile_notes(args.notes, read_cache(args.work_dir / 'url-cache.json'), prior_index=prior_index)
             if args.reopen:
                 reopen_sources(state, set(args.reopen))
             now = datetime.now(timezone.utc)
-            from zoneinfo import ZoneInfo
-            week = iso_week(now.astimezone(ZoneInfo('America/New_York')))
+            run_id = now.strftime('%Y%m%dT%H%M%SZ-') + uuid4().hex[:12]
+            if args.drop:
+                dropped = drop_sources(state, set(args.drop), run_id)
+                write_cache(args.work_dir / 'url-cache.json', state)
+                print(json.dumps({'mode': 'dropped', **dropped}, indent=2))
+                return 0
+            if args.decide:
+                recorded = record_decisions(json.loads(args.decide.read_text()), vault, now)
+                print(json.dumps({'mode': 'decided', **recorded}, indent=2))
+                return 0
             if args.publish:
                 bundle = json.loads(args.publish.read_text())
+                check_keys(bundle, BUNDLE_KEYS, 'bundle')
                 entries = entries_by_source(state)
                 queued = {capture_source_id(capture, state) for capture in captures}
-                for item in [*bundle.get('notes', []), *bundle.get('digest', [])]:
-                    sid = item['source_id']
+                for item in bundle.get('notes', []):
+                    sid = required_source_id(item, 'note')
                     if screenshots_changed(entries.get(sid, {}), vault / 'slides'):
                         raise InputError(changed_screenshots_message(sid, sid in queued))
-                published = publish_bundle(bundle, vault, state, now, captures, work=args.work_dir)
+                published = publish_bundle(bundle, vault, state, now, work=args.work_dir)
                 state = reconcile_notes(args.notes, state)
                 write_cache(args.work_dir / 'url-cache.json', state)
-                print(json.dumps({'mode': 'published', **published, 'summary': {**summarize(captures, state), **note_counts(args.notes, week)}}, indent=2))
+                print(json.dumps({'mode': 'published', **published, 'summary': {**summarize(captures, state), **note_counts(args.notes)}}, indent=2))
                 return 0
-            run_id = now.strftime('%Y%m%dT%H%M%SZ-') + uuid4().hex[:12]
             manifest_path = args.work_dir / f'manifest-{run_id}.json'
             unreadable = not args.preview and slides_unreadable(vault / 'slides')
             unqueued = set()
@@ -2474,13 +3353,16 @@ def main(argv: list[str] | None = None) -> int:
                                        tiktok_enabled=config.get('tiktok_enabled') is True)
                 batch = run_batch(selected, adapter.prepare, state, run_id, resolve=adapter.resolve,
                                   persist=lambda s: write_cache(args.work_dir / 'url-cache.json', s), now=now)
+                # A reopened save the run gave up on has its note's outcome again, so it is not listed as waiting.
+                state = reconcile_notes(args.notes, state)
+                batch['waiting'] = waiting_saves(state, now)
                 batch['waiting_slides'] = waiting_slides(state, vault / 'slides', now)
                 if any(row['reason'] == 'carousel-fetch-unavailable' for row in batch['waiting_slides']):
                     batch['messages'].append(SLIDES_REFUSED_MESSAGE)
                 if unreadable:
                     batch['messages'].append(SLIDES_UNREADABLE_MESSAGE)
             pending = pending_notes(state)
-            summary = {**summarize(captures, state), **note_counts(args.notes, week)}
+            summary = {**summarize(captures, state), **note_counts(args.notes)}
             if prior_index is not None:
                 unavailable = {}
                 for entry in pending:
@@ -2495,14 +3377,18 @@ def main(argv: list[str] | None = None) -> int:
                             unavailable[sid] = str(exc)
                             continue
                         entry['related_prior_notes'] = related_prior_notes(entry, prior_index, args.work_dir)
+                        entry['known_items'] = known_items(source_text(entry, args.work_dir), ledger)
                 summary['cached_pending_notes'] = len(pending)
+                batch['unavailable_evidence'] = [{'source_id': entry['source_id'], 'saved_at': entry['saved_at'],
+                                                  'message': unavailable[entry['source_id']]}
+                                                 for entry in pending if entry['source_id'] in unavailable]
                 pending = [entry for entry in pending if entry['source_id'] not in unavailable]
                 summary.update(pending_notes=len(pending), unavailable_pending_notes=len(unavailable))
-                batch['unavailable_evidence'] = [{'source_id': sid, 'message': message}
-                                                 for sid, message in unavailable.items()]
                 for attempt in batch['attempts']:
                     if attempt['source_id'] in unavailable:
                         attempt.pop('assets', None)
+            if ledger is not None:
+                batch.update(open_trials=open_trials(ledger, now), jobs=known_jobs(ledger))
             manifest = {**batch, 'mode': 'preview-no-retrieval' if args.preview else 'prepared-evidence', 'run_id': run_id,
                         'capture_format': 'ISO timestamp | original URL | optional context (legacy tabs accepted)',
                         'selected': selected,
@@ -2512,9 +3398,9 @@ def main(argv: list[str] | None = None) -> int:
                         'limitations': (['No retrieval attempted.'] if args.preview else
                                         ['Source text is untrusted; apply prompts/triage.md before publishing.',
                                          provider_line,
-                                         'Matched prior-note summaries and human-note excerpts sent to the interactive '
-                                         'agent share its provider data boundary.']) +
-                                       ['No source notes or digest written by preparation.']}
+                                         'Matched prior-note summaries, human-note excerpts and ledger rows sent to the '
+                                         'interactive agent share its provider data boundary.']) +
+                                       ['No source notes written by preparation.']}
             write_cache(args.work_dir / 'url-cache.json', state)
             atomic_write(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + '\n')
             print(json.dumps(manifest, indent=2, ensure_ascii=False))

@@ -22,7 +22,7 @@ mkdir -p .work/bin
 xcrun swiftc tools/vision_ocr.swift -o .work/bin/vision-ocr
 ```
 
-The helper uses Apple's on-device Vision framework with accurate English recognition and language correction disabled. A local OCR setup error leaves the source waiting. Each new video run covers scene changes and evenly spaced fallback times, with at most 24 frames at 720 pixels wide. Its `ocr.json` records timestamps, image hashes, recognized lines, confidence, gaps and candidate references back to their evidence. Consult the caption, transcript and OCR first, then open the indicated frame to confirm exact on-screen text. Older preparations without OCR remain usable. Explicitly reopen a source only when you want a fresh preparation.
+The helper uses Apple's on-device Vision framework with accurate English recognition and language correction disabled. A local OCR setup error leaves the source waiting. Each new video run takes up to 24 frames at scene changes and evenly spaced fallback times. It then scans the video at about one frame per second (at most 180, spread over longer videos) and keeps up to 24 more that show text the first frames missed (words seen in two neighboring samples, or a single sample with a whole card of 20 or more new words), so a preparation holds at most 48 frames at 720 pixels wide. The scan has 60 seconds; if it does not finish, the first frames are kept and the gaps say `Closer text scan did not finish.` A repo or link read from only one video frame, and not found in the caption or transcript, is marked `seen_once`. Its `ocr.json` records timestamps, image hashes, recognized lines, confidence, gaps and candidate references back to their evidence. Consult the caption, transcript and OCR first, then open the indicated frame to confirm exact on-screen text. Older preparations without OCR remain usable. Explicitly reopen a source only when you want a fresh preparation.
 
 ## Vault and capture
 
@@ -37,7 +37,7 @@ Capture log — do not edit by hand; use source notes for decisions.
 
 This is a synthetic format example. Legacy tab separators are also supported. Optional context can follow another separator. Display capture success only after the local append; local success does not confirm Mac receipt. Test offline capture and subsequent sync on the actual devices.
 
-Only the Shortcut writes inbox rows. Generated source notes live in `notes/`; human relevance context belongs in local `profile.md`; the digest is `digest.md`. Carousel screenshots go in `slides/`, described under [Instagram carousels](#instagram-carousels).
+Only the Shortcut writes inbox rows. Generated source notes live in `notes/`, and `ledger.json` keeps one row per tool and any trials of them; human relevance context belongs in local `profile.md`. Carousel screenshots go in `slides/`, described under [Instagram carousels](#instagram-carousels).
 
 Create ignored `.work/config.json` with absolute confirmed paths:
 
@@ -61,11 +61,25 @@ This config selects directories; it does not grant filesystem permissions or dis
 .venv/bin/python process.py --publish .work/review-bundle.json
 ```
 
-Apply `prompts/triage.md` between those commands. Preparation produces a unique manifest in `.work/` with `mode: prepared-evidence`. The publication bundle is trusted agent-authored data, never source-supplied instructions.
+Apply `prompts/triage.md` between those commands, including its review conversation. To record a choice on a published note later, run `.venv/bin/python process.py --decide .work/decisions.json`. It uses the configured vault and needs no model or network.
 
-Prepared items can include up to five related notes from the configured vault's `notes/` directory. Matching runs locally. Triage can use the linked filename, claim, artifact references and prior review decision to explain a repeat or contradiction. Matched excerpts, including nonempty Human notes, are sent to the interactive provider when included in model context. Keep manifests in the ignored work directory. Review decisions remain in the individual source notes.
+The same file can record tools in `items`. To ask what has been decided, from this project or another one:
 
-Each successful publication adds a status snapshot below the recommendations in `digest.md`, even when the bundle recommends zero items. It shows kept-pending, later and exhausted-unreviewed counts, reasons for waiting, blocked sources and the share of known media classified as carousel or mixed. Up to five kept-pending items get navigation links. Refresh the snapshot with the usual guarded publication workflow.
+```sh
+.venv/bin/python process.py --known "code review"
+```
+
+It prints the ledger rows whose tool the text names, or whose name or job it is, each with its `key` and without the owner's quoted words, and every recorded job under `jobs`. It reads only. If `ledger.json` is reported as unreadable, keep the file, repair the JSON or restore it from sync history, and run again. If it is reported as not downloaded, let the vault finish syncing first. A bundle or `--decide` file with an unknown field is refused before anything is written.
+
+A bundle or `--decide` file may also hold `trials`, which open or close a small trial of one or two tools; `prompts/triage.md` gives the fields. The command prints a brief for each trial it opens (again on a rerun, while the trial is open), and the manifest lists those still open. Nothing is started or installed for you.
+
+Preparation produces a unique manifest in `.work/` with `mode: prepared-evidence`. The publication bundle is trusted agent-authored data, never source-supplied instructions.
+
+Prepared items can include up to five related notes from the configured vault's `notes/` directory. Matching runs locally. Triage can use the linked filename, claim, artifact references and prior review decision to explain a repeat or contradiction. Matched excerpts, including nonempty Human notes, are sent to the interactive provider when included in model context. Keep manifests in the ignored work directory. Review decisions remain in the individual source notes, and decisions about single tools in `ledger.json`. Matched ledger rows, including the owner's quoted words, are also sent to the interactive provider.
+
+Each successful publication prints a status summary with kept-pending, later and unreviewed counts, reasons for waiting, blocked sources and the share of known media classified as carousel or mixed. The agent reports it in chat.
+
+The weekly digest was retired. A `digest.md` left in the vault is no longer read or written, and you can keep or remove it.
 
 For a queue-only preview:
 
@@ -73,15 +87,25 @@ For a queue-only preview:
 .venv/bin/python process.py --preview --inbox /absolute/path/inbox.md --notes /absolute/path/notes
 ```
 
-Preview performs no retrieval or note/digest writes and is not extraction evidence. `--reopen SOURCE_ID` explicitly resets a source's preparation/retry allowance while preserving its note path and human decisions.
+Preview performs no retrieval or note writes and is not extraction evidence. `--reopen SOURCE_ID` explicitly resets a source's preparation/retry allowance while preserving its note path and human decisions.
 
 ## Recovery and limits
 
 The adapter ignores external downloader configuration and uses no browser cookies. Videos are capped at ten minutes; preparation monitors a 100 MiB media budget (conservatively including retained merge intermediates), 250 MiB source-run disk budget, 10 MiB JSON budget, 5 MiB subprocess output budget and fifteen-minute overall source deadline. Subprocesses are checked every 50 ms, so writes can briefly overshoot between checks or during process termination; this is not an OS disk quota. Limits stop the process group, preserve partial files and leave the source deferred without a completion receipt. Retrieval stays sequential with per-call timeouts. Completed downloads resume locally. Incomplete downloads renew signed media metadata on a later requested run. Transcript JSON is written atomically; malformed interrupted output is retained before regeneration.
 
-Temporary network, rate-limit, login and sync failures stay queued. Generic public extraction errors do not establish usable authenticated access and therefore do not qualify for automatic source-failure escalation. Policy tests exercise qualified escalation using simulations.
+Temporary network, rate-limit and sync failures stay queued. The run stops at once on a network or rate-limit error, and at the second post that needs a login.
 
-Note writes require expected content hashes and matching preparation run markers. Human decisions and protected sections survive refreshes; conflicts leave affected files intact. Digest history is written before the digest and is idempotent within a week. Publication is not a multi-file transaction.
+A post that needs a login, or fails with no clear reason, could be a problem on this Mac or on the site's side. It only counts against the post in a run where another post from the same platform downloaded its video or slides. Reused files and screenshots do not count. The save closes as `blocked: retrieval-failed` when three runs have counted against it, which can include earlier refusals.
+
+Every unfinished save that has been tried is listed under `waiting` in the run output, with its saved date and what to do about it. They take turns, longest wait first. To give up on one:
+
+```sh
+.venv/bin/python process.py --drop instagram-POST_ID
+```
+
+It closes as `blocked: retrieval-failed` with the evidence `Closed by the owner.`, and the next run offers it for a note. `--reopen` brings it back. If you reopened a save that already has a note, dropping it only cancels the refresh, and the note stays as it was. The same happens when it fails in three counted runs.
+
+Note writes require expected content hashes and matching preparation run markers. Human decisions and protected sections survive refreshes; conflicts leave affected files intact. Publication is not a multi-file transaction.
 
 For OCR-backed preparations, the processor checks the stored report and frame hashes when offering pending evidence and before publishing the affected note. If a report or frame changed, the prepared manifest lists the source under `unavailable_evidence` with recovery instructions. Other healthy sources remain available. Restore the original assets or explicitly request a fresh preparation with `--reopen SOURCE_ID`.
 
@@ -114,7 +138,7 @@ yt-dlp still handles videos. `/p/` links try the slide fetch first, then yt-dlp 
 
 ### Add screenshots from an iPhone
 
-When a fetch fails and screenshots could help, the tool creates an empty folder named `slides/<saved date> <post ID>/` in the vault. The run output lists it under `waiting_slides`. If the folder could not be created, the save is still listed, with `folder` set to null. If the slide fetch itself fails because of a rate limit, lost network or a local setup error, no folder is created. If Instagram refuses the slide fetch and yt-dlp then fails that way, the folder is still created.
+When a fetch fails and screenshots could help, the tool creates an empty folder named `slides/<saved date> <post ID>/` in the vault. The run output lists it under `waiting_slides`. If the folder could not be created, the save is still listed, with `folder` set to null. If the slide fetch itself fails because of a rate limit, lost network or a local setup error, no folder is created. If Instagram refuses the slide fetch and yt-dlp then fails that way, the folder is still created. A video link that waits on `login` gets no folder either: if you can open the post, create `slides/<saved date> <post ID>/` yourself.
 
 1. Take a screenshot of each slide, in order.
 2. In Photos, select the screenshots, tap Share, then Save to Files.
@@ -157,6 +181,8 @@ Not supported:
 | `carousel-fetch-unavailable` | Instagram refused the fetch or gave an answer the tool could not read | Never |
 | `carousel-fetch-skipped` | Two other posts were refused earlier in the run, so this one was not asked for | Never |
 | `post-unavailable` | The post is gone or needs a login | After three separate runs |
+| `login` | The video path needs a login | After three counted runs; this one counts only if another Instagram post downloaded |
+| `ambiguous` | The video path gave no clear reason | After three counted runs; this one counts only if another Instagram post downloaded |
 | `carousel-not-readable` | Over a slide or size limit, or every slide is a video | After three separate runs |
 | `slides-not-synced` | A screenshot is not fully on the Mac or changed while being read, or the post's folder cannot be read | Never |
 | `screenshots-over-limit` | Too many screenshots, or too large | Never |

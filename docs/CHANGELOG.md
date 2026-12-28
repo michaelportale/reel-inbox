@@ -1,5 +1,57 @@
 # Changelog
 
+## 2026-12-27 - Closer reading of text-heavy videos
+- Why: videos that flash a new list card every second or two lost much of their on-screen text.
+- Videos get a second pass at about one frame per second. Up to 24 more frames are kept where they show text the first frames missed, so evidence holds at most 48. Older preparations still verify.
+- The scan has 60 seconds. If it does not finish, the first frames are kept and the gap says so.
+- A repo or link read from only one video frame, and not in the caption or transcript, is marked `seen_once`.
+- A frame is kept for text seen in two neighboring samples, or for 20 or more new words in a single sample.
+- If the text helper exits with an error during this pass, the first frames are kept too.
+- Tried on nine saved videos: on-screen words found that were in neither speech nor caption rose from 65% to 93%, at 5 to 17 more seconds per video. The 20-word rule was tuned on those same videos, so expect less on others. Unit tests are synthetic.
+
+## 2026-12-27 - Dead saves no longer block retries
+- Why: one post that always needed a login stopped every run before the posts behind it, and posts that always failed for an unclear reason held all ten slots forever.
+- One login wall no longer stops the run; a second different post does.
+- Login and unexplained failures now close as `retrieval-failed` after three counted runs. Such a failure counts only if another post from the same platform downloaded in that run; refusals share the count.
+- Every unfinished save takes turns, longest wait first. The manifest lists them under `waiting` with the saved date and advice.
+- `process.py --drop SOURCE_ID` closes a waiting save when the owner says so.
+- A reopened save that already has a note keeps it when it is dropped or fails three times. Only the refresh ends.
+- Checked with synthetic tests only. Not tried on the real vault.
+
+## 2026-12-27 - Small trials
+- Why: some keeps are only settled by trying the tool, and two tools with one job are best compared on the same task.
+- Bundles and `--decide` files take `trials`: open one (one or two tools, 5 to 240 minutes, a success test and a project name) or close it with a result and an optional winner. Both need the owner's words.
+- The command prints a brief for each open trial the file opens. The tool starts and installs nothing, and closing a trial decides nothing about its tools.
+- The manifest lists `open_trials`. Rows from `known_items` and `--known` carry a `key`.
+- Checked with synthetic tests only. Not tried on the real vault.
+
+## 2026-12-27 - One ledger of tools
+- Why: many posts are lists of tools, and the same tool turns up again and again. A decided tool should not be brought up twice.
+- `ledger.json` at the vault root holds one row per tool: link, job, finding, source posts, decision and earlier decisions. Bundles and `--decide` files add to it with `items`.
+- Each pending entry in the manifest lists `known_items`. `process.py --known TEXT` prints matching rows without the owner's words. Both also list every recorded job under `jobs`.
+- Running the same bundle or `--decide` file again now finishes an interrupted write instead of reporting a conflict.
+- Misspelled note, decision, item or top-level payload fields and a missing `source_id` are refused with a clear message.
+- A ledger that iCloud has not downloaded yet is reported, not treated as empty.
+- An item that would give one tool another tool's decision (same repository link, or one name-only row and several links) is refused, as is text the ledger cannot store.
+- Checked with synthetic tests only. Not tried on the real vault. Starting rows from earlier decisions are not filled in yet.
+
+## 2026-12-27 - Weekly digest retired
+- Why: decisions now happen in the conversation, and saves arrive slower than a weekly digest assumes.
+- The publisher no longer writes `digest.md`. A bundle that still lists digest items is refused before anything is written. An existing `digest.md` is never read or changed.
+- The counts it showed are in the `summary` that `--publish` prints, and the agent reports them in chat. The links to kept-pending notes and the count of saves unreviewed after two digest weeks are gone.
+- Older notes keep `digest_weeks`, which is still checked and cannot be changed. New notes do not get it.
+- Checked with synthetic tests only. Not tried on the real vault.
+
+## 2026-12-27 - Decisions in the write-up
+- Why: recording a choice meant opening a note and filling in fields. The owner now says it in chat and the publisher writes it down.
+- A bundle note can carry a `decision`, and `process.py --decide FILE` records one on a published note without changing its text. Each keeps the owner's words and the date.
+- Choices are `decline`, `later`, `reference`, `trial` and `adopt`. They set `review` and `reference_only`; `used_on` sets `acted_on`.
+- `--decide` does not index earlier notes. `--publish` reports `decisions_recorded` too.
+- Without a decision, a publish still cannot change those fields. Saves the owner did not mention stay undecided.
+- A new note gets its name only once it is fully written, and text a note cannot store is refused before any write. An unreadable note is named in the error.
+- The end of the frontmatter is now a line that is exactly `---`, so quoted words containing dashes cannot cut it short.
+- Checked with synthetic tests only. Not tried on the real vault.
+
 ## 2026-12-27 - Deferred carousel edge cases
 - Why: six narrow problems were left open when carousel support landed (issues 16 to 21). Each was reproduced with a failing test first.
 - Share links: a `/share/` link to a carousel is now read when yt-dlp can tell which post it leads to, and a share save that closed as `instagram-POST_ID` can be reopened. A link that gives no post ID still closes as `not-video`. Not tried with a real share link.

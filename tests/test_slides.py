@@ -1199,15 +1199,16 @@ class SlideRoutingTests(unittest.TestCase):
         captures = [self.capture(f'p/C{n}/', f'2026-11-{n + 1:02d}T00:00:00Z') for n in range(10)]
         captures.append(self.capture('reel/R/', '2026-11-20T00:00:00Z'))
         self.videos.update({f'C{n}': NOT_VIDEO for n in range(10)}, R='ERROR: something else')
-        cache = p.new_cache()
+        cache, missed = p.new_cache(), False
         for run, outcome in enumerate(('unknown', 'unknown', 'unknown', 'timeout', 'timeout', 'identity-conflict')):
             self.slides.update({f'C{n}': {'outcome': outcome} for n in range(10)})
             tried = [entry['source_id'] for entry in self.run_batch(captures, cache)['attempts']]
             with self.subTest(run=run):
-                # The first run is all new saves, oldest first; after that the reel is never passed over.
-                self.assertEqual('instagram-R' in tried, run > 0)
+                # Ten saves fill a run, so the reel can be passed over, but never twice in a row.
+                self.assertTrue('instagram-R' in tried or not missed)
+            missed = 'instagram-R' not in tried
         entries = p.entries_by_source(cache)
-        self.assertNotIn('last_attempt_at', entries['instagram-R'])
+        self.assertIn('last_attempt_at', entries['instagram-R'])
         self.assertFalse(any('slide_attempt' in entry for entry in entries.values()))
 
     def test_failing_screenshots_give_up_their_turn(self):
@@ -1277,8 +1278,9 @@ class SlideRoutingTests(unittest.TestCase):
                 self.slides['A'] = {'outcome': answer}
                 self.assertEqual(self.run_batch(captures, cache)['attempts'][-1]['temporary_reason'], answer)
                 self.assertEqual(p.entries_by_source(cache)['instagram-A']['last_attempt_at'], stamp)
+                # The reel took its turn in the same run as the carousel, so the older save is first again.
                 self.assertEqual([c['source_id'] for c in p.select_batch(captures, cache, self.now)],
-                                 ['instagram-R', 'instagram-A'])
+                                 ['instagram-A', 'instagram-R'])
                 fresh = p.new_cache()
                 self.run_batch(captures[:1], fresh)
                 self.assertNotIn('last_attempt_at', p.entries_by_source(fresh)['instagram-A'])
@@ -1312,9 +1314,6 @@ class SlideRoutingTests(unittest.TestCase):
             stream.truncate(p.SLIDE_BYTES + 1)
         waiting = {'refused': 'carousel-fetch-unavailable', 'empty': 'slides-not-synced',
                    'huge': 'screenshots-over-limit'}
-        self.assertEqual({'post-unavailable', 'carousel-not-readable', 'carousel-fetch-skipped',
-                          'slide-images-unreadable', *waiting.values()},
-                         p.SLIDE_WAITING)
         for code, kind in waiting.items():
             with self.subTest(kind):
                 captures, cache = [self.capture(f'p/{code}/')], p.new_cache()
@@ -1415,7 +1414,11 @@ class SlideRoutingTests(unittest.TestCase):
         self.run_batch(captures, cache)
         self.assertEqual([c['source_id'] for c in p.select_batch(captures, cache, self.now)],
                          ['instagram-R0', 'instagram-R1', 'instagram-R2'])
-        self.assertFalse(any('last_attempt_at' in entry for entry in cache['urls'].values()))
+        # A tried reel now goes behind an untried one, even an older tried one.
+        new = self.capture('reel/New/', '2026-12-19T00:00:00Z')
+        self.assertEqual([c['source_id'] for c in p.select_batch([*captures, new], cache, self.now)],
+                         ['instagram-New', 'instagram-R0', 'instagram-R1', 'instagram-R2'])
+        self.assertTrue(all('last_attempt_at' in entry for entry in cache['urls'].values()))
 
     def test_turns_compare_moments_not_text(self):
         captures = [self.capture('p/A/'), self.capture('p/B/')]
@@ -1534,17 +1537,14 @@ class SlideCommandTests(unittest.TestCase):
         self.assertEqual((code, error), (0, ''))
         return json.loads(output)
 
-    def publish(self, *pending, digest=()):
+    def publish(self, *pending):
         """Publish what an agent would write for these prepared entries."""
         def current(path):
             return p.url_hash(path.read_text()) if path.exists() else None
-        bundle = {'digest_expected_sha256': current(self.vault / 'digest.md'),
-                  'notes': [{'source_id': entry['source_id'], 'preparation_run_id': entry['preparation_run_id'],
+        bundle = {'notes': [{'source_id': entry['source_id'], 'preparation_run_id': entry['preparation_run_id'],
                              'expected_sha256': current(self.notes / f"{entry['source_id']}.md"),
                              'title': 'Synthetic carousel', 'claim': 'Claim', 'verdict': 'Verdict',
-                             'artifacts': 'Slide 2', 'next_action': 'Try it.'} for entry in pending],
-                  'digest': [{'source_id': sid, 'benefit': 'Useful', 'effort': 'Ten minutes',
-                              'uncertainty': 'Untested', 'next_action': 'Try it'} for sid in digest]}
+                             'artifacts': 'Slide 2', 'next_action': 'Try it.'} for entry in pending]}
         path = self.work / 'bundle.json'
         path.write_text(json.dumps(bundle))
         return self.run_main('--publish', str(path))
@@ -1568,12 +1568,12 @@ class SlideCommandTests(unittest.TestCase):
         report = json.loads(Path(pending['assets']['ocr']).read_text())
         self.assertEqual([[line['text'] for line in row['lines']] for row in report['frames']],
                          [[], ['Synthetic slide text'], []])
-        code, _, error = self.publish(pending, digest=['instagram-Ab_1'])
+        code, output, error = self.publish(pending)
         self.assertEqual((code, error), (0, ''))
         note = p.read_note(self.notes / 'instagram-Ab_1.md')['metadata']
         self.assertEqual((note['status'], note['media_kind']), ('ready', 'carousel'))
-        self.assertIn('Carousel or mixed posts account for 1 of 1 known media sources',
-                      (self.vault / 'digest.md').read_text())
+        summary = json.loads(output)['summary']
+        self.assertEqual((summary['carousel_sources'], summary['known_media_sources']), (1, 1))
         self.assertEqual(self.inbox.read_bytes(), before)
         self.assertEqual(self.prepare()['pending_notes'], [])
         self.assertFalse(self.root.exists())
@@ -1677,6 +1677,7 @@ class SlideCommandTests(unittest.TestCase):
         self.assertEqual(manifest['pending_notes'], [])
         row, = manifest['unavailable_evidence']
         self.assertEqual(row['source_id'], 'instagram-Ab_1')
+        self.assertEqual(row['saved_at'], '2026-12-01T09:00:00-05:00')
         self.assertIn('no longer in inbox.md', row['message'])
         code, _, error = self.publish(first)
         self.assertEqual((code, error.strip()), (2, row['message']))

@@ -1,5 +1,5 @@
 {
-  "_comment": "SYNTHETIC. No real video, account, or URL. The entry is what preparation would cache for one source; the bundle is what the reviewing agent would hand to the publisher. tests/test_example.py runs both through the real publisher and checks the two Markdown files in this directory against its output.",
+  "_comment": "SYNTHETIC. No real video, account, or URL. The entry is what preparation would cache for one source; the bundle is what the reviewing agent would hand to the publisher. tests/test_example.py runs both through the real publisher and checks the example note in this directory against its output.",
   "now": "2026-01-05T15:00:00+00:00",
   "entry": {
     "source_id": "instagram-EXAMPLE",
@@ -21,7 +21,6 @@
     "media_kind_evidence": {"origin": "metadata", "observed_at": "2026-01-05T14:58:00+00:00"}
   },
   "bundle": {
-    "digest_expected_sha256": null,
     "notes": [
       {
         "source_id": "instagram-EXAMPLE",
@@ -32,15 +31,6 @@
         "verdict": "Small but real. The alias matches the documented flags of the tool it wraps (checked against the tool's manual on 2026-01-05), and it does nothing the tool cannot already do. Worth two minutes, not a workflow change.",
         "artifacts": "- Frame at 0:12: the alias as shown on screen (copied from the frame, not reconstructed).\n- Caption: no additional commands.\n- Not verified: the creator's claim that it \"saves ten minutes a day\".",
         "next_action": "Try the alias in a scratch shell before adding it to a profile."
-      }
-    ],
-    "digest": [
-      {
-        "source_id": "instagram-EXAMPLE",
-        "benefit": "One alias for a command you run every day.",
-        "effort": "Two minutes; no install.",
-        "uncertainty": "The time-saved claim is the creator's and is unverified.",
-        "next_action": "Try it in a scratch shell."
       }
     ]
   }

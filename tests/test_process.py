@@ -101,19 +101,6 @@ class QueueTests(unittest.TestCase):
 
 
 class RetryTests(unittest.TestCase):
-    def ambiguous(self):
-        return {'kind': 'ambiguous', 'network_usable': True, 'login_usable': True,
-                'source_specific': True}
-
-    def test_three_separate_runs_escalate_but_same_run_cannot_count_twice(self):
-        e = entry(capture('A'))
-        for run, expected in [('one', 1), ('one', 1), ('two', 2), ('three', 3)]:
-            e = p.apply_result(e, self.ambiguous(), run)
-            self.assertEqual(e['ambiguous_failures'], expected)
-        self.assertEqual(e['outcome'], 'blocked')
-        self.assertEqual(e['blocked_reason'], 'retrieval-failed')
-        self.assertFalse(e['processed'])
-
     def test_temporary_and_unproven_ambiguous_never_block(self):
         for kind in ['network', 'timeout', 'rate-limit', 'login', 'sync', 'ambiguous']:
             e = entry(capture('A'))
@@ -159,7 +146,7 @@ class RetryTests(unittest.TestCase):
                 self.assertEqual(result['outcome'], expected)
 
     def test_stop_errors_leave_unattempted_queued_and_preserve_retry_after(self):
-        for kind in ['network', 'rate-limit', 'login']:
+        for kind in ['network', 'rate-limit']:
             state = cache()
             selected = p.select_batch([capture('A'), capture('B')], state, NOW)
             calls = []
@@ -168,8 +155,6 @@ class RetryTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertFalse(state['urls'].get(key(capture('B')), {}).get('attempted', False))
             self.assertEqual(result['unattempted'], ['instagram-B'])
-            if kind == 'login':
-                self.assertIn('Re-login to the dedicated profile; affected links remain queued.', result['messages'])
             if kind == 'rate-limit':
                 self.assertEqual(state['retry_after'], '2026-10-16T12:00:00Z')
 
@@ -180,7 +165,7 @@ class RetryTests(unittest.TestCase):
         state = cache()
         calls = []
         result = p.run_batch(p.select_batch([a, b], state, NOW),
-            lambda c: calls.append(c) or self.ambiguous(), state, 'run',
+            lambda c: calls.append(c) or {'kind': 'duration-limit'}, state, 'run',
             resolve=lambda c: {'source_id': 'instagram-SAME'})
         self.assertEqual(len(calls), 1)
         self.assertEqual(state['urls'][key(a)]['ambiguous_failures'], 1)
@@ -209,7 +194,7 @@ def note_text(sid='instagram-A', url='https://www.instagram.com/reel/A/', **chan
     meta = {'source_id': sid, 'source_url': url, 'source_urls': [url],
             'saved_at': '2026-10-01T09:00:00-04:00', 'processed_at': '2026-10-15T12:00:00Z',
             'status': 'ready', 'blocked_reason': None, 'review': 'new', 'acted_on': None,
-            'reference_only': False, 'digest_weeks': []}
+            'reference_only': False}
     meta.update(changes)
     # JSON scalar values are valid YAML and make fixtures independent of PyYAML.
     return '---\n' + ''.join(f'{k}: {json.dumps(v)}\n' for k, v in meta.items()) + \
@@ -255,7 +240,7 @@ class NoteTests(unittest.TestCase):
     def test_safe_update_rejects_intervening_edit_and_human_field_loss(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / 'a.md'
-            before = note_text(review='keep', digest_weeks=['2026-W40'])
+            before = note_text(review='keep')
             path.write_text(before)
             proposed = before.replace('Creator says X.', 'Creator says Y.')
             edited = before.replace('Keep my edit.', 'New human edit.')
@@ -291,19 +276,7 @@ class NoteTests(unittest.TestCase):
                 p.read_note(path)
 
 
-class DigestTests(unittest.TestCase):
-    def test_two_iso_weeks_and_same_week_regeneration(self):
-        note = {'status': 'ready', 'review': 'new', 'digest_weeks': []}
-        for week in ['2026-W40', '2026-W40', '2026-W41']:
-            self.assertTrue(p.digest_eligible(note, week))
-            note = p.record_digest_week(note, week)
-        self.assertEqual(note['digest_weeks'], ['2026-W40', '2026-W41'])
-        self.assertFalse(p.digest_eligible(note, '2026-W42'))
-        self.assertEqual(p.iso_week(datetime(2027, 1, 1, tzinfo=timezone.utc)), '2026-W53')
-        for review in ['keep', 'skip', 'later']:
-            self.assertFalse(p.digest_eligible({**note, 'review': review}, '2026-W41'))
-        self.assertFalse(p.digest_eligible({**note, 'status': 'blocked'}, '2026-W41'))
-
+class CountTests(unittest.TestCase):
     def test_kept_pending_uses_all_required_conditions(self):
         note = {'status': 'ready', 'review': 'keep', 'acted_on': None, 'reference_only': False}
         self.assertTrue(p.kept_pending(note))

@@ -19,8 +19,7 @@ def render() -> dict:
         vault = Path(td)
         (vault / 'notes').mkdir()
         p.publish_bundle(fixture['bundle'], vault, cache, datetime.fromisoformat(fixture['now']))
-        return {'example-note.md': (vault / 'notes' / 'instagram-EXAMPLE.md').read_text(encoding='utf-8'),
-                'example-digest.md': (vault / 'digest.md').read_text(encoding='utf-8')}
+        return {'example-note.md': (vault / 'notes' / 'instagram-EXAMPLE.md').read_text(encoding='utf-8')}
 
 
 class ExampleTests(unittest.TestCase):
@@ -33,7 +32,7 @@ class ExampleTests(unittest.TestCase):
     def test_example_note_passes_the_note_validator(self):
         note = p.parse_note((EXAMPLES / 'example-note.md').read_text(encoding='utf-8'))
         self.assertEqual(note['metadata']['source_id'], 'instagram-EXAMPLE')
-        self.assertEqual(note['metadata']['digest_weeks'], ['2026-W02'])
+        self.assertEqual(note['metadata']['review'], 'new')
 
 
 if __name__ == '__main__':
