@@ -131,12 +131,14 @@ class IdentityTests(unittest.TestCase):
     def test_invalid_tiktok_urls(self):
         urls = ['https://www.tiktok.com/@one', 'https://www.tiktok.com/@one/live',
                 'https://www.tiktok.com/music/123', 'https://www.tiktok.com/@one/photo/123',
-                'https://www.tiktok.com.evil.test/@one/video/123',
                 'https://user@www.tiktok.com/@one/video/123',
                 'https://www.tiktok.com:444/@one/video/123',
                 'https://www.tiktok.com/@one/video/notnumeric']
         for url in urls:
             self.assertEqual(p.parse_source_url(url)['kind'], 'unsupported')
+        # A lookalike host is an ordinary web page, never a TikTok post.
+        lookalike = p.parse_source_url('https://www.tiktok.com.evil.test/@one/video/123')
+        self.assertEqual((lookalike['platform'], lookalike['source_id'][:4]), ('web', 'url-'))
         with tempfile.TemporaryDirectory() as td:
             a = p.MediaAdapter(Path(td), Path(td), 'run', tiktok_enabled=True)
             with patch('process.bounded_run', side_effect=AssertionError('no downloader')):

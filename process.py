@@ -9,9 +9,12 @@ from __future__ import annotations
 import argparse
 import copy
 from datetime import datetime, timezone, timedelta
+from email.message import Message
 from email.utils import parsedate_to_datetime
 import errno
 import hashlib
+from html.parser import HTMLParser
+import io
 import json
 import math
 from pathlib import Path
@@ -23,7 +26,7 @@ import subprocess
 import sys
 import time
 from typing import Callable, NamedTuple
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit, urljoin
+from urllib.parse import parse_qsl, quote, urldefrag, urlencode, urlsplit, urlunsplit, urljoin
 import socket
 import ssl
 import ipaddress
@@ -61,7 +64,13 @@ KNOWN_LIMIT = 60
 TRIAL_FIELDS = ('question', 'job', 'items', 'limit_minutes', 'success', 'project', 'said')
 QUESTION_LIMIT, SUCCESS_LIMIT, RESULT_LIMIT = 200, 300, 500
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
-MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'unknown'}
+MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'page', 'unknown'}
+PLATFORMS = {'instagram', 'tiktok', 'github', 'web'}
+PAGE_BYTES = 2 * 1024**2
+PAGE_SECONDS = 20  # For one whole request, however slowly its bytes arrive.
+PAGE_REDIRECTS = 5
+PAGE_CHARACTERS = 200
+PAGE_MATCH_CHARACTERS = 512 * 1024  # Long enough for a list of hundreds of tools, short enough to match quickly.
 SLIDE_LIMIT = 20
 # Evidence frames: visual_sample_times' 16 cuts and 8 coverage points, then what the text scan adds.
 BASE_FRAME_LIMIT = 16 + 8
@@ -112,10 +121,19 @@ RULES = {
     'timeout': rule('The request or the processing took too long. Run again.'),
     'unsupported-url': rule("This link is not a kind of post the tool can read, so save the post's own link. "
                             'This one closes after three runs.', closes='three-runs'),
-    'unsupported-platform': rule('This site is not supported, or TikTok is turned off in the config. The save '
-                                 'closes after three runs.', closes='three-runs'),
-    'unsafe-redirect': rule('The share link led somewhere the tool will not follow, so save the full post link. '
-                            'This one closes after three runs.', closes='three-runs'),
+    'unsupported-platform': rule('This site is not supported, or TikTok is turned off in the config. If the link '
+                                 'starts with http://, save the https:// link instead. The save closes after three '
+                                 'runs.', closes='three-runs'),
+    'unsafe-redirect': rule('The link led somewhere the tool will not follow, so save the full link of the post or '
+                            'page. This one closes after three runs.', closes='three-runs'),
+    'page-unavailable': rule('The page or repository is gone, private or not working. Check the link. The save '
+                             'closes after three runs.', closes='three-runs'),
+    'page-not-readable': rule('The site refused the tool, or the page is too large, not a text page, or has too '
+                              'little text without a login or JavaScript. Paste the text in chat. The save closes '
+                              'after three runs.', closes='three-runs'),
+    'page-unreachable': rule('The site did not answer. It may be down, or this Mac may be offline. A run counts '
+                             'toward closing the save only if another web page downloaded.',
+                             closes='three-proven-runs'),
     'duration-limit': rule('The video is longer than ten minutes or has no usable length. The save closes after '
                            'three runs.', closes='three-runs'),
     'post-unavailable': rule('The post is gone or needs a login, and the save closes after three runs. '
@@ -170,7 +188,7 @@ def rule_for(kind: str | None) -> Rule:
 
 
 class Downloaded(dict):
-    """A result whose post's media or slides came over the network in this run.
+    """A result whose post's media or slides, or whose page, came over the network in this run.
 
     The mark is the type rather than a key, so no receipt or cache can keep it for a later run.
     """
@@ -406,6 +424,29 @@ def clean_url(url: str) -> str:
 
 TIKTOK_HOSTS = {'tiktok.com', 'www.tiktok.com', 'm.tiktok.com', 'vm.tiktok.com', 'vt.tiktok.com'}
 INSTAGRAM_HOSTS = {'instagram.com', 'www.instagram.com', 'm.instagram.com'}
+YOUTUBE_HOST = re.compile(r'(?:.+\.)?(?:youtube\.com|youtube-nocookie\.com|youtu\.be)')
+# The last label starts with a letter, which also refuses every way to write an IPv4 address.
+DNS_NAME = re.compile(r'(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?')
+# First path segments that are GitHub's own pages, never an account.
+GITHUB_PAGES = set("""
+about account apps codespaces collections contact copilot customer-stories dashboard discussions enterprise
+explore features gist gists issues join login logout marketplace mobile new nonprofit notifications
+open-source organizations orgs partners premium-support pricing pulls readme resources search security
+sessions settings signup site solutions sponsors stars team topics trending users watching why-github
+""".split())
+# An account name has no doubled or trailing hyphen, so the first '--' always ends it and no two repositories share an ID.
+GITHUB_OWNER = r'[a-z0-9](?:-?[a-z0-9])*'
+SOURCE_ID = re.compile(r'instagram-[A-Za-z0-9_-]+|tiktok-[0-9]+|url-[a-f0-9]{64}'
+                       rf'|github-{GITHUB_OWNER}--[a-z0-9._-]{{1,100}}')
+
+
+def github_repo(path: str) -> str:
+    """The lowercase owner/name a github.com path is inside, or '' for a page that is not in a repository."""
+    repo = '/'.join(path.lstrip('/').split('/')[:2]).lower().removesuffix('.git')
+    if not MEMORY_REPO.fullmatch(repo):
+        return ''
+    owner, name = repo.split('/')
+    return '' if owner in GITHUB_PAGES or name in {'.', '..'} else repo
 
 
 def parse_source_url(url: str) -> dict:
@@ -435,6 +476,15 @@ def parse_source_url(url: str) -> dict:
         elif ((host in {'vm.tiktok.com', 'vt.tiktok.com'} and re.fullmatch(r'/[A-Za-z0-9_-]+/?', parts.path))
               or (host == 'www.tiktok.com' and re.fullmatch(r'/t/[A-Za-z0-9_-]+/?', parts.path))):
             result.update(kind='short', retrieval_url='https://' + host + parts.path)
+    elif parts.scheme == 'https' and host and DNS_NAME.fullmatch(host) and not YOUTUBE_HOST.fullmatch(host):
+        repo = github_repo(parts.path) if host in {'github.com', 'www.github.com'} else ''
+        owner, _, name = repo.partition('/')
+        if repo and re.fullmatch(GITHUB_OWNER, owner):
+            result.update(platform='github', kind='canonical', source_id=f'github-{owner}--{name}',
+                          retrieval_url='https://github.com/' + repo)
+        else:
+            result.update(platform='web', kind='canonical', source_id='url-' + url_hash(url),
+                          retrieval_url=urldefrag(clean_url(url)).url)
     return result
 
 
@@ -444,6 +494,43 @@ def source_id(url: str) -> str:
 
 def public_addresses(host: str) -> list[str]:
     return list(dict.fromkeys(row[4][0] for row in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)))
+
+
+def is_public_address(value: str) -> bool:
+    """Refuse any address that is not on the public internet, or that carries an IPv4 address which is not."""
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if not address.is_global or address.is_multicast:
+        return False
+    if address.version == 4:
+        return True
+    if address.is_site_local:
+        return False
+    embedded = address.ipv4_mapped or address.sixtofour
+    # NAT64, and the old IPv4-compatible form, keep the IPv4 address in the last 32 bits.
+    if address in ipaddress.ip_network('64:ff9b::/96') or int(address) >> 32 == 0:
+        embedded = ipaddress.IPv4Address(int(address) & 0xffffffff)
+    return embedded is None or is_public_address(str(embedded))
+
+
+def all_public(addresses: list[str]) -> bool:
+    return bool(addresses) and all(map(is_public_address, addresses))
+
+
+def retry_time(value: object, now: datetime | None = None) -> str | None:
+    """Read a Retry-After header, in seconds or as a date; None if it is missing, malformed or already past."""
+    if not isinstance(value, str):
+        return None
+    base = now or datetime.now(timezone.utc)
+    try:
+        until = base + timedelta(seconds=int(value)) if re.fullmatch(r'[0-9]+', value) else parsedate_to_datetime(value)
+        if until.tzinfo is not None and until > base:
+            return until.astimezone(timezone.utc).isoformat()
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
 
 
 def https_head(url: str, address: str) -> dict:
@@ -466,6 +553,206 @@ def https_head(url: str, address: str) -> dict:
         connection.close()
 
 
+class DeadlineSocket(io.RawIOBase):
+    """The part of a socket http.client needs, with one deadline for the request instead of one for each read."""
+    def __init__(self, sock: socket.socket, deadline: float):
+        self.sock, self.deadline = sock, deadline
+
+    def _arm(self) -> None:
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('The request took too long.')
+        self.sock.settimeout(left)
+
+    def sendall(self, data: bytes) -> None:
+        self._arm()
+        self.sock.sendall(data)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        self._arm()
+        return self.sock.recv_into(buffer)
+
+    def makefile(self, mode: str) -> io.BufferedReader:
+        # A second object, because http.client closes the connection before it reads the body.
+        return io.BufferedReader(DeadlineSocket(self.sock, self.deadline))
+
+
+# Everything a request line may hold as it is; '%' stays, so an escaped link is not escaped twice.
+URL_SAFE = "%/:?#[]@!$&'()*+,;=~"
+
+
+def https_get(url: str, address: str, *, limit: int, accept: str = 'text/html,text/plain;q=0.9') -> dict:
+    """One GET without cookies or a token, pinned to the validated IP with hostname TLS verification.
+
+    The body is read only for a 200, and stops at limit + 1 bytes so that the caller can tell it is too large.
+    """
+    deadline = time.monotonic() + PAGE_SECONDS
+    parts = urlsplit(url)
+    sock = socket.create_connection((address, 443), timeout=PAGE_SECONDS)
+    try:
+        sock.settimeout(max(0.001, deadline - time.monotonic()))
+        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parts.hostname)
+        connection = http.client.HTTPSConnection(parts.hostname)
+        connection.auto_open = 0  # Never reconnect by name, which would skip the checked address.
+        connection.sock = DeadlineSocket(sock, deadline)
+        connection.request('GET', quote((parts.path or '/') + ('?' + parts.query if parts.query else ''), safe=URL_SAFE),
+                           headers={'User-Agent': 'Mozilla/5.0', 'Accept': accept, 'Accept-Encoding': 'identity',
+                                    'Connection': 'close'})
+        response = connection.getresponse()
+        body = response.read(limit + 1) if response.status == 200 else b''
+        if response.status == 200 and response.length and len(body) <= limit:
+            raise http.client.IncompleteRead(body, response.length)
+        return {'status': response.status, 'body': body, 'location': response.getheader('Location'),
+                'content_type': response.getheader('Content-Type'),
+                'content_encoding': response.getheader('Content-Encoding'),
+                'retry_after': response.getheader('Retry-After'),
+                'requests_left': response.getheader('X-RateLimit-Remaining'),
+                'limit_resets': response.getheader('X-RateLimit-Reset')}
+    finally:
+        sock.close()
+
+
+def storable_text(value: object) -> str:
+    """Drop what YAML or JSON cannot store, such as control characters and half of a surrogate pair."""
+    if not isinstance(value, str):
+        return ''
+    return re.sub('[^\t\n\x20-\x7e\xa0-\ud7ff\ue000-\ufefe\uff00-\ufffd\U00010000-\U0010ffff]', '',
+                  value.replace('\r\n', '\n').replace('\r', '\n'))
+
+
+def page_line(value: object) -> str | None:
+    return ' '.join(storable_text(value).split())[:1000] or None
+
+
+def decode_page(body: bytes, content_type: str, *, html: bool) -> str:
+    """Decode with the declared charset, else the one in a meta tag, else UTF-8, replacing bad bytes."""
+    header = Message()
+    header['Content-Type'] = content_type
+    names = [header.get_content_charset()]
+    if html and (meta := re.search(rb'<meta[^>]{0,500}?charset\s*=\s*["\']?\s*([\w.:-]+)', body[:4096], re.I)):
+        names.append(meta[1].decode('ascii', 'replace'))
+    for name in names:
+        try:
+            # Python's own escape and host name codecs are not charsets a page can be in.
+            if name and re.match(r'(?i)(?:utf-?(?:8|16|32)|iso|latin|us-?ascii|ascii|windows|cp|x-|mac|koi8|big5'
+                                 r'|gb|hz|euc|shift|sjis|ms|tis|johab)', name):
+                # Browsers read latin-1 as windows-1252, which has the curly quotes such pages really use.
+                latin = re.fullmatch(r'(?i)(?:iso-?8859-?1|latin-?1|us-ascii|ascii)', name.replace('_', '-'))
+                return body.decode('cp1252' if latin else name, 'replace')
+        except (LookupError, UnicodeError):
+            pass
+    return body.decode('utf-8', 'replace')
+
+
+class PageParser(HTMLParser):
+    """Collect a page's text and title, leaving out regions that are not its content.
+
+    A region is dropped only when its own end tag closes it. One that never ends, or that a parent closes, keeps
+    its text, because extra menu text does less harm than losing the page.
+    """
+    DROPPED = {'script', 'style', 'nav', 'header', 'footer', 'noscript', 'template', 'svg', 'title'}
+    VOID = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr'}
+    BLOCKS = {'address', 'article', 'aside', 'blockquote', 'br', 'dd', 'details', 'div', 'dl', 'dt', 'figcaption',
+              'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'li', 'main', 'nav',
+              'ol', 'p', 'pre', 'section', 'summary', 'table', 'tr', 'ul'}
+
+    def __init__(self):
+        super().__init__()
+        self.open_tags, self.counts = [], {}
+        self.parts = []
+        # Each open dropped region: its tag, where its text starts in parts, and the headline to keep from an
+        # article's own header (None anywhere else).
+        self.regions = []
+        self.title, self.headline, self.article_headline, self.heading = '', '', '', []
+
+    def _inside(self, *tags) -> bool:
+        return any(self.counts.get(tag) for tag in tags)
+
+    def _emit(self, text: str) -> None:
+        self.parts.append(text)
+        # The headline of an article usually sits in the article's header, and is kept without the rest of it.
+        if self.regions and self.regions[-1][2] is not None and self._inside('h1'):
+            self.regions[-1][2].append(text)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.VOID:
+            self._emit('\n' if tag in self.BLOCKS else ' ')
+            return
+        if tag in self.DROPPED:
+            headline = [] if tag == 'header' and self._inside('article', 'main') else None
+            self.regions.append((tag, len(self.parts), headline))
+        self.open_tags.append(tag)
+        self.counts[tag] = self.counts.get(tag, 0) + 1
+        if tag in self.BLOCKS:
+            self._emit('\n')
+            if re.fullmatch('h[1-6]', tag):
+                self._emit('#' * int(tag[1]) + ' ')
+        elif tag in {'td', 'th'}:
+            self._emit(' ')
+
+    def handle_endtag(self, tag):
+        if not self.counts.get(tag):
+            return
+        if tag in self.BLOCKS:
+            self._emit('\n')
+        if tag == 'h1' and (text := ' '.join(''.join(self.heading).split())):
+            self.headline = self.headline or text
+            if self._inside('article', 'main'):
+                self.article_headline = self.article_headline or text
+        if tag == 'h1':
+            self.heading = []
+        while True:
+            closed = self.open_tags.pop()
+            self.counts[closed] -= 1
+            if self.regions and closed == self.regions[-1][0]:
+                region = self.regions.pop()
+                if closed == tag:
+                    self._drop(*region)
+            if closed == tag:
+                return
+
+    def _drop(self, tag: str, start: int, headline: list[str] | None) -> None:
+        if tag == 'title' and not self.regions and not self.title:
+            self.title = ''.join(self.parts[start:])
+        self.parts[start:] = [*(headline or []), '\n' if tag in self.BLOCKS else ' ']
+
+    def handle_data(self, data):
+        if self._inside('h1') and (not self.regions or self.regions[-1][0] == 'header'):
+            self.heading.append(data)
+        self._emit(data if self._inside('pre') else re.sub(r'\s+', ' ', data))
+
+
+def tidy_text(text: str) -> str:
+    text = re.sub(r'[ \t\xa0]+\n', '\n', storable_text(text) + '\n')
+    text = re.sub(r'(?m)^(?: (?=\S)|#{1,6}$)', '', text)
+    return re.sub(r'\n{3,}', '\n\n', text).strip()
+
+
+def page_text(html: str) -> dict:
+    """The title and readable text of an HTML page, with headings marked by # signs."""
+    parser, rest = PageParser(), html
+    # A tag, comment or script that never ends makes the parser hold back all that follows it. Step past it and
+    # go on. A few times is enough for a real page, and keeps a hostile one from being scanned over and over.
+    for _ in range(10):
+        parser.reset()
+        parser.feed(rest)
+        rest = parser.rawdata
+        if not rest or not (parser.cdata_elem or rest.startswith('<')):
+            parser.close()
+            break
+        if not parser.cdata_elem:
+            rest = rest[1:]
+    else:
+        parser.reset()
+        parser.handle_data(re.sub(r'<[^<>]*>', ' ', rest))
+    text = tidy_text(''.join(parser.parts))
+    title = page_line(parser.title) or page_line(parser.article_headline) or page_line(parser.headline)
+    return {'title': title or '', 'text': text}
+
+
 def resolve_tiktok_short(url: str, request: Callable, *, resolver: Callable = public_addresses,
                          now: datetime | None = None) -> dict:
     """Validate every redirect before connecting; injectable transport takes (URL, IP)."""
@@ -481,24 +768,15 @@ def resolve_tiktok_short(url: str, request: Callable, *, resolver: Callable = pu
                     or parsed['kind'] == 'unsupported'):
                 return {'kind': 'unsafe-redirect'}
             addresses = resolver(parts.hostname)
-            if not addresses or any(not ipaddress.ip_address(ip).is_global for ip in addresses):
+            if not all_public(addresses):
                 return {'kind': 'unsafe-redirect'}
             if parsed['kind'] == 'canonical':
                 return {'source_id': parsed['source_id'], 'retrieval_url': parsed['retrieval_url']}
             response = request(current, addresses[0])
             status = response['status']
             if status == 429:
-                result = {'kind': 'rate-limit'}
-                retry = response.get('retry_after')
-                if isinstance(retry, str):
-                    try:
-                        base = now or datetime.now(timezone.utc)
-                        until = base + timedelta(seconds=int(retry)) if re.fullmatch(r'[0-9]+', retry) else parsedate_to_datetime(retry)
-                        if until.tzinfo is not None and until > base:
-                            result['retry_after'] = until.astimezone(timezone.utc).isoformat()
-                    except (ValueError, TypeError, OverflowError):
-                        pass
-                return result
+                retry = retry_time(response.get('retry_after'), now)
+                return {'kind': 'rate-limit', **({'retry_after': retry} if retry else {})}
             if status in {401, 403}:
                 return {'kind': 'login'}
             if status not in {301, 302, 303, 307, 308}:
@@ -759,10 +1037,10 @@ def save_entry(cache: dict, entry: dict) -> None:
 
 def validate_media_metadata(data: dict) -> None:
     if 'platform' in data:
-        if data['platform'] not in {'instagram', 'tiktok'}:
+        if data['platform'] not in PLATFORMS:
             raise InputError('Invalid media platform.')
         sid = data.get('source_id', '')
-        if sid.startswith(('instagram-', 'tiktok-')) and not sid.startswith(data['platform'] + '-'):
+        if sid.startswith(('instagram-', 'tiktok-', 'github-')) and not sid.startswith(data['platform'] + '-'):
             raise InputError('Media platform conflicts with source identity.')
     if 'media_kind' in data:
         if data['media_kind'] not in MEDIA_KINDS:
@@ -864,7 +1142,7 @@ def apply_result(entry: dict, result: dict, run_id: str) -> dict:
 def platform_of(entry: dict) -> str | None:
     """Read the platform from the post's identity or its link's host; never guess it."""
     prefix = entry['source_id'].partition('-')[0]
-    if prefix in {'instagram', 'tiktok'}:
+    if prefix in {'instagram', 'tiktok', 'github'}:
         return prefix
     return next((found for url in entry['source_urls'] if (found := parse_source_url(url)['platform'])), None)
 
@@ -1048,7 +1326,7 @@ def parse_note(text: str) -> dict:
         raise InputError('Invalid note status or review.')
     if type(metadata['reference_only']) is not bool:
         raise InputError('reference_only must be a boolean.')
-    if not isinstance(metadata['source_id'], str) or not re.fullmatch(r'(?:instagram-[A-Za-z0-9_-]+|tiktok-[0-9]+|url-[a-f0-9]{64})', metadata['source_id']):
+    if not isinstance(metadata['source_id'], str) or not SOURCE_ID.fullmatch(metadata['source_id']):
         raise InputError('Invalid source identity.')
     validate_media_metadata(metadata)
     timestamp(metadata['saved_at'])
@@ -1094,7 +1372,7 @@ def read_note(path: Path) -> dict:
 # Keep raw notes and full token sets in memory; only short excerpts from matches
 # belong in a prepared manifest. A source's URLs are identities, not fetch targets.
 MEMORY_URL = re.compile(r"(?i)(?<![\w./@-])(?:[a-z][a-z0-9+.-]{0,20}://|www\.|github\.com/)[^\s<>\"'`]+")
-MEMORY_LOCAL_PATH = re.compile(r'<(?:/|~)[^>]*>|(?<![\w:/.-])(?:~/|/|\.{1,2}/|\.work/)[^\s)\]]+')
+MEMORY_LOCAL_PATH = re.compile(r'<(?:/|~)[^>]{0,1024}>|(?<![\w:/.-])(?:~/|/|\.{1,2}/|\.work/)[^\s)\]]+')
 MEMORY_REPO = re.compile(r'(?<![\w./@%+-])([a-z\d][a-z\d-]{0,38}/[a-z\d_.-]{1,100})(?![\w./%+-])', re.I)
 MEMORY_STOP = set("""
 a about add after again all already also an and any anything app are around artifact artifacts as
@@ -1145,13 +1423,8 @@ def memory_reference(raw: str) -> str:
             return ''
         path = parts.path.rstrip('/')
         if host == 'github.com':
-            if path.lstrip('/').split('/')[0].lower() in {'settings', 'orgs', 'login', 'search', 'topics',
-                                                         'marketplace', 'features', 'sponsors', 'users'}:
-                return ''
-            repo = '/'.join(path.lstrip('/').split('/')[:2]).removesuffix('.git')
-            if MEMORY_REPO.fullmatch(repo) and repo.rsplit('/', 1)[1] not in {'.', '..'}:
-                return 'https://github.com/' + repo.lower()
-            return ''
+            repo = github_repo(path)
+            return 'https://github.com/' + repo if repo else ''
         # A query can select distinct documents at an otherwise identical path.
         if any(not (k.lower().startswith('utm_') or k.lower() in {'fbclid', 'gclid'})
                for k, _ in parse_qsl(parts.query, keep_blank_values=True)):
@@ -1305,7 +1578,7 @@ def prior_note_summary(path: Path, document: dict) -> dict:
 
 def memory_asset_json(work: Path, sid: str, asset: object, name: str) -> dict:
     """Read optional evidence only from that source's prepared asset layouts."""
-    if not isinstance(asset, str) or not re.fullmatch(r'instagram-[\w-]+|tiktok-[0-9]+', sid, re.ASCII):
+    if not isinstance(asset, str) or not SOURCE_ID.fullmatch(sid):
         return {}
     try:
         root = work.resolve()
@@ -1329,7 +1602,7 @@ def memory_asset_json(work: Path, sid: str, asset: object, name: str) -> dict:
 
 
 def source_text(entry: dict, work: Path) -> str:
-    """The words one prepared source contains: title, caption, transcript and on-screen text."""
+    """The words one prepared source contains: title, caption, transcript and on-screen text, or a page's text."""
     assets = entry['assets']
     sid = entry['source_id']
     transcript = memory_asset_json(work, sid, assets.get('transcript'), 'transcript')
@@ -1341,7 +1614,12 @@ def source_text(entry: dict, work: Path) -> str:
             lines = frame.get('lines', []) if isinstance(frame, dict) else []
             if isinstance(lines, list):
                 parts.extend(line.get('text') for line in lines[:128] if isinstance(line, dict))
-    return '\n'.join(t[:65536] for t in parts if isinstance(t, str))
+    parts = [t[:65536] for t in parts if isinstance(t, str)]
+    if page := memory_asset_json(work, sid, assets.get('page'), 'page'):
+        # The page's own address names the repository it is about. A list of tools is often longer than a caption.
+        texts = [*entry['source_urls'], *(page.get(field) for field in ('address', 'description', 'text'))]
+        parts += [t[:PAGE_MATCH_CHARACTERS] for t in texts if isinstance(t, str)]
+    return '\n'.join(parts)
 
 
 def related_prior_notes(entry: dict, index: list[dict], work: Path) -> list[dict]:
@@ -1839,17 +2117,20 @@ def summarize(captures: list[dict], cache: dict) -> dict:
             waiting[sid] = e.get('temporary_reason') or 'never-attempted'
     reasons = {reason: list(waiting.values()).count(reason) for reason in set(waiting.values())}
     classified = [e for e in sources.values() if e.get('outcome') in TERMINAL]
+    # Pages are not posts, so they stay out of the media kinds and of both carousel shares.
+    pages = {sid for sid, e in sources.items() if e.get('media_kind') == 'page'}
+    classified_posts = [e for e in classified if e['source_id'] not in pages]
     blocked = [e for e in classified if e['outcome'] == 'blocked']
     carousel = sum(e.get('blocked_reason') == 'not-video' for e in blocked)
-    known_media = [e for e in sources.values() if e.get('media_kind') in MEDIA_KINDS - {'unknown'} and e.get('media_kind_evidence')]
+    known_media = [e for e in sources.values() if e.get('media_kind') in MEDIA_KINDS - {'unknown', 'page'} and e.get('media_kind_evidence')]
     known_carousels = sum(e['media_kind'] in {'carousel', 'mixed'} for e in known_media)
     return {'waiting': len(waiting), 'waiting_reasons': reasons, 'blocked': len(blocked),
             'not_video': carousel, 'classified': len(classified),
-            'carousel_share': carousel / len(classified) if classified else None,
+            'carousel_share': carousel / len(classified_posts) if classified_posts else None,
             'pending_notes': len(pending_notes(cache)),
             'completed_notes': sum(bool(e.get('processed') and e.get('note_path')) for e in sources.values()),
             'known_media_sources': len(known_media), 'carousel_sources': known_carousels,
-            'unknown_media_sources': len(source_ids) - len(known_media),
+            'unknown_media_sources': len(source_ids) - len(known_media) - len(pages),
             'carousel_share_known_media': known_carousels / len(known_media) if known_media else None,
             'media_kind_conflicts': sum(bool(e.get('media_kind_conflicts')) for e in sources.values())}
 
@@ -2246,6 +2527,31 @@ def verify_visual_evidence(assets: dict, sid: str, work: Path, deadline: float |
                          f'Restore its prepared assets or run --reopen {sid}.') from exc
 
 
+def verify_page_evidence(assets: dict, sid: str, work: Path) -> None:
+    """Check that a stored page is still the one that was prepared, before it is offered or published."""
+    if 'page' not in assets and 'page_sha256' not in assets:
+        return
+    try:
+        page = Path(assets['page'])
+        if (not SOURCE_ID.fullmatch(sid) or page.name != 'page.json' or page.resolve() != page or not page.is_file()
+                or page.parent.parent != work.resolve() / 'assets' / sid):
+            raise ValueError('invalid page receipt')
+        check_source_budget(page.parent)
+        raw = page.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != assets.get('page_sha256'):
+            raise ValueError('page changed')
+        if not isinstance(json.loads(raw)['text'], str):
+            raise ValueError('page has no text')
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        raise InputError(f'Page evidence for {sid} is missing or changed. '
+                         f'Restore its prepared assets or run --reopen {sid}.') from exc
+
+
+def verify_evidence(assets: dict, sid: str, work: Path, deadline: float | None = None) -> None:
+    verify_visual_evidence(assets, sid, work, deadline)
+    verify_page_evidence(assets, sid, work)
+
+
 class PublicInstagramAdapter:
     """Public-only, bounded preparation. Receipts allow interrupted triage to resume."""
     def __init__(self, work: Path, model: Path, run_id: str):
@@ -2320,7 +2626,7 @@ class PublicInstagramAdapter:
                 p = Path(name).resolve()
                 if not p.is_relative_to(self.work) or not p.is_file() or not p.stat().st_size:
                     raise ValueError('evidence unavailable')
-            verify_visual_evidence(assets, sid, self.work, self.deadline)
+            verify_evidence(assets, sid, self.work, self.deadline)
             return data
         except BudgetExceeded as exc:
             return {'kind': exc.kind}
@@ -2880,31 +3186,194 @@ class InstagramSlideAdapter:
             return {'kind': 'local-preparation-error'}
 
 
+class PageAdapter:
+    """Prepare a GitHub repository or a web page. The site is read as anyone would see it, without an account."""
+    API = 'api.github.com'
+
+    def __init__(self, work: Path, run_id: str, *, wait: Callable[[], None], request: Callable = https_get,
+                 resolver: Callable = public_addresses):
+        self.work, self.run_id = work.resolve(), run_id
+        self.wait, self.request, self.resolver = wait, request, resolver
+        self.downloaded = False
+
+    def prepare(self, capture: dict) -> dict:
+        self.downloaded = False
+        parsed = parse_source_url(capture['retrieval_url'])
+        if parsed['platform'] == 'github':
+            result = self._repository(capture['source_id'], urlsplit(parsed['retrieval_url']).path.strip('/'))
+        elif parsed['platform'] == 'web':
+            result = self._web_page(capture['source_id'], parsed['retrieval_url'])
+        else:
+            result = {'kind': 'unsupported-platform'}
+        return Downloaded(result) if self.downloaded else result
+
+    def _get(self, url: str, accept: str, *, host: str | None = None) -> dict:
+        """Follow redirects, checking each address before connecting to it. With host, never leave that host."""
+        for _ in range(PAGE_REDIRECTS + 1):
+            platform = parse_source_url(url)['platform']
+            if platform not in {'github', 'web'}:
+                # A post on a site with its own rules must be saved as that post, not read as a page.
+                return {'kind': 'unsupported-url' if platform else 'unsafe-redirect'}
+            name = urlsplit(url).hostname
+            if host and name != host:
+                return {'kind': 'unsafe-redirect'}
+            addresses = self.resolver(name)
+            if not all_public(addresses):
+                return {'kind': 'unsafe-redirect'}
+            self.wait()
+            response = self.request(url, addresses[0], limit=PAGE_BYTES, accept=accept)
+            location = response.get('location')
+            if response['status'] not in {301, 302, 303, 307, 308} or not isinstance(location, str):
+                self.downloaded |= response['status'] == 200
+                return {**response, 'address': url}
+            try:
+                # Header bytes arrive as latin-1, whatever they were written in.
+                url = urldefrag(urljoin(url, quote(location.strip().encode('latin-1', 'replace'), safe=URL_SAFE))).url
+            except ValueError:
+                return {'kind': 'unsafe-redirect'}
+        return {'kind': 'unsafe-redirect'}
+
+    @staticmethod
+    def _body(response: dict) -> bytes | None:
+        """The whole body, or None if it is over the limit or was compressed although we asked for it not to be."""
+        encoding = (response.get('content_encoding') or 'identity').strip().lower()
+        return response['body'] if encoding == 'identity' and len(response['body']) <= PAGE_BYTES else None
+
+    def _web_page(self, sid: str, url: str) -> dict:
+        try:
+            response = self._get(url, 'text/html,text/plain;q=0.9')
+        except (OSError, http.client.HTTPException):
+            return {'kind': 'page-unreachable'}  # One dead site says nothing about the connection, so the run goes on.
+        if 'kind' in response:
+            return response
+        if response['status'] != 200:
+            return {'kind': 'page-not-readable' if response['status'] in {401, 403} else 'page-unavailable'}
+        content_type = response.get('content_type') or ''
+        media_type = content_type.partition(';')[0].strip().lower()
+        body = self._body(response)
+        if body is None or media_type not in {'text/html', 'text/plain'}:
+            return {'kind': 'page-not-readable'}
+        text = decode_page(body, content_type, html=media_type == 'text/html')
+        page = page_text(text) if media_type == 'text/html' else {'title': '', 'text': tidy_text(text)}
+        if len(page['text']) < PAGE_CHARACTERS:
+            return {'kind': 'page-not-readable'}
+        return self._store(sid, 'web', {'address': response['address'], **page},
+                           ['Images, video, comments loaded later and text built by JavaScript were not read.'])
+
+    def _api(self, path: str, accept: str) -> dict:
+        try:
+            response = self._get(f'https://{self.API}/repos/{path}', accept, host=self.API)
+        except TimeoutError:
+            return {'kind': 'timeout'}
+        except (OSError, http.client.HTTPException):
+            return {'kind': 'network'}
+        if 'kind' in response:
+            return response
+        status, left, retry = response['status'], response.get('requests_left'), response.get('retry_after')
+        if status == 429 or (status == 403 and (left == '0' or retry)):
+            until = retry_time(retry)
+            if until is None and left == '0':
+                until = self._reset_time(response.get('limit_resets'))
+            return {'kind': 'rate-limit', **({'retry_after': until} if until else {})}
+        return response
+
+    @staticmethod
+    def _reset_time(value: object) -> str | None:
+        try:
+            until = datetime.fromtimestamp(int(value), timezone.utc)
+        except (ValueError, TypeError, OverflowError, OSError):
+            return None
+        return until.isoformat() if until > datetime.now(timezone.utc) else None
+
+    def _repository(self, sid: str, repo: str) -> dict:
+        response = self._api(repo, 'application/vnd.github+json')
+        if 'kind' in response:
+            return response
+        if response['status'] != 200:
+            return {'kind': 'page-unavailable'}
+        try:
+            data = json.loads(self._body(response) or b'')
+            full_name = data['full_name']
+            if not MEMORY_REPO.fullmatch(full_name) or full_name.split('/')[1] in {'.', '..'}:
+                raise ValueError('invalid repository name')
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return {'kind': 'ambiguous'}
+        readme = self._api(f'{full_name}/readme', 'application/vnd.github.raw+json')
+        if 'kind' in readme:
+            return readme
+        if readme['status'] not in {200, 404}:
+            return {'kind': 'page-unavailable'}
+        gaps = ['Only the description and README were read, not the code.']
+        text = ''
+        if readme['status'] == 404:
+            gaps.append('The repository has no README.')
+        elif (body := self._body(readme)) is None:
+            gaps.append('The README could not be read, or is over 2 MiB.')
+        elif not (text := tidy_text(body.decode('utf-8', 'replace'))):
+            gaps.append('The README is empty.')
+        description = page_line(data.get('description'))
+        if not text and not description:
+            return {'kind': 'page-not-readable'}
+        terms = data.get('license') if isinstance(data.get('license'), dict) else {}
+        license_id = page_line(terms.get('spdx_id'))
+        return self._store(sid, 'github', {
+            'address': 'https://github.com/' + full_name, 'title': full_name, 'description': description,
+            'license': page_line(terms.get('name')) if license_id in {None, 'NOASSERTION'} else license_id,
+            'pushed_at': page_line(data.get('pushed_at')),
+            'archived': data['archived'] if isinstance(data.get('archived'), bool) else None,
+            'default_branch': page_line(data.get('default_branch')), 'text': text}, gaps)
+
+    def _store(self, sid: str, platform: str, page: dict, gaps: list[str]) -> dict:
+        directory = self.work / 'assets' / sid / self.run_id
+        if directory.resolve() != directory:
+            return {'kind': 'local-assets-unavailable'}
+        path = directory / 'page.json'
+        # Not escaped to ASCII, which could take a page of accented text over the 10 MiB limit for data files.
+        text = json.dumps(page, indent=2, ensure_ascii=False)
+        try:
+            directory.mkdir(parents=True, exist_ok=False)
+            atomic_write(path, text)
+        except OSError:
+            return {'kind': 'local-preparation-error'}
+        return {'source_id': sid, 'kind': 'ready', 'platform': platform, 'media_kind': 'page',
+                'media_kind_evidence': {'origin': 'metadata', 'observed_at': datetime.now(timezone.utc).isoformat()},
+                'assets': {'page': str(path), 'page_sha256': url_hash(text), 'title': page['title'] or None,
+                           'gaps': gaps}}
+
+
 class MediaAdapter:
     """Platform routing only; cache, selection and retry ownership remain in run_batch."""
     def __init__(self, work: Path, model: Path, run_id: str, *, tiktok_enabled: bool = False,
                  request: Callable = https_head, resolver: Callable = public_addresses,
-                 slides_root: Path | None = None):
+                 slides_root: Path | None = None, get: Callable = https_get):
         self.instagram = PublicInstagramAdapter(work, model, run_id)
         self.slides = InstagramSlideAdapter(work, run_id, slides_root)
         self.tiktok = PublicTikTokAdapter(work, model, run_id)
         self.tiktok_enabled = tiktok_enabled
-        self.request, self.resolver = request, resolver
-        self.last_request = 0.0
+        self.request, self.resolver, self.get = request, resolver, get
+        # Looked up on each call, so a replaced transport or resolver serves pages too.
+        self.pages = PageAdapter(work, run_id, wait=self._wait_turn, resolver=lambda host: self.resolver(host),
+                                 request=lambda url, address, **options: self.get(url, address, **options))
+        self.last_request = self.last_finished = 0.0
 
     def resolve(self, capture: dict) -> dict:
         self.instagram.deadline = self.tiktok.deadline = self.slides.deadline = time.monotonic() + 900
-        self._sync_request_clocks()
-        try:
-            return self._resolve(capture)
-        finally:
-            self._sync_request_clocks()
+        return self._attempt(self._resolve, capture)
 
     def _sync_request_clocks(self) -> None:
         adapters = (self, self.instagram, self.tiktok, self.slides)
         latest = max(adapter.last_request for adapter in adapters)
         for adapter in adapters:
             adapter.last_request = latest
+
+    def _wait_turn(self) -> None:
+        """Keep our own requests 3 seconds from the last one, and from the end of a download that made several."""
+        time.sleep(max(0, 3 - (time.monotonic() - max(self.last_request, self.last_finished))))
+        self.last_request = time.monotonic()
+
+    def _paced_request(self, url: str, address: str) -> dict:
+        self._wait_turn()
+        return self.request(url, address)
 
     def _resolve(self, capture: dict) -> dict:
         parsed = parse_source_url(capture['original_url'])
@@ -2918,18 +3387,22 @@ class MediaAdapter:
                 # a share link to a reel makes no extra request.
                 resolution['retrieval_url'] = f"https://www.instagram.com/reel/{sid.removeprefix('instagram-')}/"
             return resolution
+        cached = capture.get('source_id', '')
+        if parsed['platform'] in {'github', 'web'}:
+            # A save filed by its link before repositories had their own ID keeps it, and so does its note.
+            sid = cached if cached.startswith('url-') else parsed['source_id']
+            if cached not in {'', sid}:
+                return {'kind': 'identity-conflict'}
+            return {'source_id': sid, 'retrieval_url': parsed['retrieval_url']}
         if not self.tiktok_enabled:
             return {'kind': 'unsupported-platform'}
-        cached = capture.get('source_id', '')
         if parsed['kind'] == 'canonical':
             if cached.startswith('tiktok-') and cached != parsed['source_id']:
                 return {'kind': 'identity-conflict'}
             return {'source_id': parsed['source_id'], 'retrieval_url': parsed['retrieval_url']}
         if re.fullmatch(r'tiktok-[0-9]+', cached):
             return {'source_id': cached, 'retrieval_url': 'https://www.tiktok.com/@_/video/' + cached[7:]}
-        time.sleep(max(0, 3 - (time.monotonic() - self.last_request)))
-        self.last_request = time.monotonic()
-        return resolve_tiktok_short(capture['original_url'], self.request, resolver=self.resolver)
+        return resolve_tiktok_short(capture['original_url'], self._paced_request, resolver=self.resolver)
 
     def prepare(self, capture: dict) -> dict:
         sid = capture['source_id']
@@ -2939,15 +3412,22 @@ class MediaAdapter:
             return self._prepare_post(capture) if canonical else self._attempt(self.instagram.prepare, capture)
         if sid.startswith('tiktok-') and self.tiktok_enabled:
             return self._attempt(self.tiktok.prepare, capture) if canonical else {'kind': 'identity-conflict'}
+        if parsed['platform'] in {'github', 'web'}:
+            if not sid.startswith('url-') and not canonical:
+                return {'kind': 'identity-conflict'}
+            return self._attempt(self.pages.prepare, capture)
         return {'kind': 'unsupported-platform'}
 
     def _attempt(self, prepare: Callable, capture: dict) -> dict:
         # The source spacing is global across platforms, not per adapter.
         self._sync_request_clocks()
+        before = self.last_request
         try:
             return prepare(capture)
         finally:
             self._sync_request_clocks()
+            if self.last_request != before:
+                self.last_finished = time.monotonic()
 
     def _prepare_post(self, capture: dict) -> dict:
         """Try the path an Instagram link suggests first, then the other one if the post turns out to need it."""
@@ -3130,7 +3610,7 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, wor
         if not entry or entry.get('outcome') not in TERMINAL or item.get('preparation_run_id') != entry.get('preparation_run_id'):
             raise ConflictError('Note does not match a pending preparation marker/outcome.')
         if not entry.get('processed'):
-            verify_visual_evidence(entry.get('assets', {}), sid, work or Path(__file__).resolve().parent / '.work')
+            verify_evidence(entry.get('assets', {}), sid, work or Path(__file__).resolve().parent / '.work')
         path = Path(entry['note_path']) if entry.get('note_path') else notes_dir / f'{sid}.md'
         if path.resolve().parent != notes_dir.resolve():
             raise ConflictError('Note destination is outside the configured notes directory.')
@@ -3284,7 +3764,8 @@ def main(argv: list[str] | None = None) -> int:
             if provider is not None and (not isinstance(provider, str) or not provider.strip()):
                 raise InputError('agent_provider must be a nonempty name, or omitted.')
             # Preparation cannot see which agent will triage; only the owner's config can name it.
-            provider_line = ('Transcripts, OCR text and verification frames read by the triage agent are sent to '
+            provider_line = ('Transcripts, page text, OCR text and verification frames read by the triage agent are '
+                             'sent to '
                              + (provider.strip() if provider else "the reviewing agent's provider "
                                 '(set agent_provider in config.json to name it)') + '.')
             if not vault.is_absolute() or not vault.is_dir() or (model and not model.is_absolute()):
@@ -3372,7 +3853,7 @@ def main(argv: list[str] | None = None) -> int:
                             unavailable[sid] = changed_screenshots_message(sid, False)
                             continue
                         try:
-                            verify_visual_evidence(entry.get('assets', {}), sid, args.work_dir)
+                            verify_evidence(entry.get('assets', {}), sid, args.work_dir)
                         except InputError as exc:
                             unavailable[sid] = str(exc)
                             continue

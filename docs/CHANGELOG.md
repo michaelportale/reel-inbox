@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-27 - GitHub and article links
+- Why: some saves are a repository or an article, not a post, and those links closed as unsupported.
+- A link to any page in a GitHub repository is prepared from its description, license, last push date, archived flag and README. Other HTTPS pages are prepared from their text. Neither uses a login, cookie or token.
+- New reasons a save waits: `page-unavailable`, `page-not-readable` and `page-unreachable`. None of them stops a run.
+- Every address must be public, now also when an IPv6 address carries an IPv4 one. TikTok share links use the same check, and each of their redirects now waits three seconds too.
+- Links that closed as unsupported stay closed. `--reopen` reads them now. YouTube is still unsupported.
+- More GitHub pages, such as `/explore` and `/apps`, are no longer mistaken for repositories in notes and the ledger.
+- Pages are left out of the carousel shares.
+- Checked with synthetic tests only. No real repository or article has been fetched yet.
+
 ## 2026-12-27 - Closer reading of text-heavy videos
 - Why: videos that flash a new list card every second or two lost much of their on-screen text.
 - Videos get a second pass at about one frame per second. Up to 24 more frames are kept where they show text the first frames missed, so evidence holds at most 48. Older preparations still verify.

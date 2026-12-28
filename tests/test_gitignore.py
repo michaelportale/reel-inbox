@@ -51,6 +51,7 @@ class GitIgnoreTests(unittest.TestCase):
             'inbox.md.before-change', 'digest.md.backup', 'profile.md.bak',
             'ledger.json.backup', 'ledger.json.abc.part', 'nested/ledger.json',
             'instagram-EXAMPLE.md', 'nested/tiktok-123.md', 'url-abc.md.backup',
+            'github-acme--tool.md', 'nested/github-acme--tool.md.backup',
             'breakdowns/source.md', 'captures/links.txt', 'exports/review.csv',
             'reels/source.json', 'frames/frame.jpg',
             'metadata.json', 'prepared.json', 'resume.json', 'download-complete.json',
