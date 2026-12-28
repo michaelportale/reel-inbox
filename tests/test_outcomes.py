@@ -514,6 +514,7 @@ class DropTests(unittest.TestCase):
                 self.assertEqual(note.read_bytes(), before)
                 answers['instagram-Real'] = {'kind': 'ready', 'assets': {'caption': 'Synthetic claim.'}}
                 self.refresh('instagram-Real', self.run_once(answers), note)
+                self.assertEqual(p.read_note(note)['metadata']['status'], 'ready')  # Not the other save's old block.
                 self.assertEqual(self.notes(), [note.name])
 
     def test_two_notes_for_one_post_are_both_left_alone(self):
