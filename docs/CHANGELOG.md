@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-29 - Choices come back until they are finished
+- Why: the tool recorded choices and never brought them up again, and `trial` could be chosen with no trial behind it.
+- The manifest lists `open_items`, and `process.py --open` prints them with the open trials. The review starts with them and asks: done, start now, or drop?
+- A new trial needs a first step and an end date within 14 days, and only two can be open. A new `trial` choice is refused unless its trial is open or opens in the same file. Older trials and choices are left as they are.
+- The 14 days, the limit of two and the five items per review are judgment calls, not measured values.
+- Checked with synthetic tests, and `open_items` on a copy of 48 older notes and the 59 starting rows. Not tried on the real vault.
+
+## 2026-12-29 - Login pages are no longer mistaken for rate limits
+- Why: Instagram's redirect to its login page mentions a rate limit, so one such post stopped every run and could never close. A post ID containing 429 did the same.
+- A login redirect is now a `login` failure: one does not stop a run, a second does, and it can close after three proven runs. Only an HTTP 429 or a plain rate-limit message is a `rate-limit`.
+- The last error line of a failed download, transcription or slide fetch is kept and listed as `detail` under `waiting`.
+- Checked with synthetic tests, using the wording in yt-dlp 2026.8.19. Not tried against Instagram.
+
+## 2026-12-29 - certifi pinned
+- Why: the installed 2026.7.22 trusts a certificate authority with compromised keys (GHSA-6q48-6c7w-9gw2, fixed in 2026.10.18). It is used by requests, which instaloader needs. Run the requirements install again.
+
 ## 2026-12-27 - YouTube left out
 - YouTube links stay unsupported. The plan was to add them only if a public Short could be read without a login.
 - Checked with `yt-dlp[default]` 2026.8.19, which adds `yt-dlp-ejs` 0.8.0, and Deno 2.7.4. YouTube refused the first request for a public Short's details with "Sign in to confirm you're not a bot".

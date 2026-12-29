@@ -10,7 +10,7 @@ python -m venv .venv
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-If you installed an earlier version, run the `pip install` line again. Carousel support added a dependency, instaloader. Without it, or with a version older than the one in `requirements.txt`, carousel saves wait as `local-fetch-setup-error`.
+If you installed an earlier version, run the `pip install` line again. It also replaces a certifi release that trusts a compromised certificate authority. Carousel support added a dependency, instaloader. Without it, or with a version older than the one in `requirements.txt`, carousel saves wait as `local-fetch-setup-error`.
 
 Obtain a compatible MLX Whisper checkpoint separately. Whisper large-v3-turbo is the intended model. The processor requires an existing local model directory containing `config.json` and weights; it does not automatically download a model. Keep it under ignored `.work/models/`.
 

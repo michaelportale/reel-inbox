@@ -64,7 +64,8 @@ class LoginTests(Queue):
         manifest = self.run_once(*rows)
         self.assertEqual(manifest['unattempted'], ['instagram-C'])
         self.assertEqual(manifest['messages'], [
-            'The run stopped because two posts needed a login, which this tool does not use.'])
+            'The run stopped because two posts led to a login page, which this tool does not use. If the posts are '
+            'public, the site may be limiting visitors for now, so run again later.'])
         self.assertFalse(self.entry_exists('instagram-C'))
 
     def entry_exists(self, sid):

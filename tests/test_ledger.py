@@ -196,12 +196,15 @@ class LedgerTests(unittest.TestCase):
     def test_same_decide_file_twice_is_idempotent(self):
         self.publish()
         payload = {'decisions': [{'source_id': SID, 'expected_sha256': self.sha(), **said('trial')}],
-                   'items': [tool(decision=said('trial'))]}
+                   'items': [tool(decision=said('trial'))],
+                   'trials': [{'action': 'open', 'question': 'Does it help?', 'job': 'code review', 'items': [REPO],
+                               'limit_minutes': 30, 'success': 'Finds one bug.', 'project': 'sample-app',
+                               'next_step': 'Install it.', 'due_on': '2026-01-06', 'said': 'try it'}]}
         with mock.patch.object(p, 'write_ledger', side_effect=OSError('stopped')), self.assertRaises(OSError):
             self.decide(payload)
         note = self.path().read_bytes()
-        self.assertEqual(self.decide(payload, now=NOW + timedelta(days=1)),
-                         {'decisions_recorded': 0, 'items_recorded': 1})
+        result = self.decide(payload, now=NOW + timedelta(days=1))
+        self.assertEqual((result['decisions_recorded'], result['items_recorded'], result['trials_recorded']), (0, 1, 1))
         self.assertEqual(self.path().read_bytes(), note)
         self.assertEqual(self.rows()[REPO]['decision']['choice'], 'trial')
 

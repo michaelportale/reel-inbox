@@ -340,7 +340,10 @@ class FetchWorkerTests(unittest.TestCase):
         ]
         for name, post, responses, outcome in cases:
             with self.subTest(name):
-                self.assertEqual(self.fetch(post, responses)[0], {'outcome': outcome})
+                expected = {'outcome': outcome}
+                if name == 'other exception':
+                    expected['detail'] = 'RuntimeError: boom'
+                self.assertEqual(self.fetch(post, responses)[0], expected)
 
     def test_size_limits_stop_the_read_part_way(self):
         first = f'{IMAGE_HOST}1.jpg'
@@ -564,7 +567,8 @@ class SlidePreparationTests(unittest.TestCase):
         for index, result in enumerate([broken, *garbage, [], {}, {'outcome': 'new'}, {'outcome': ['video']}]):
             with self.subTest(index=index):
                 self.adapter.run_id = f'run-{index}'
-                self.assertEqual(self.fetch(result), {'kind': 'local-fetch-setup-error'})
+                expected = {'kind': 'local-fetch-setup-error', **({'detail': 'boom'} if result is broken else {})}
+                self.assertEqual(self.fetch(result), expected)
         self.assertEqual(self.adapter.refused, set())
 
     def test_worker_limits_and_timeouts(self):
@@ -1041,7 +1045,8 @@ class SlideRoutingTests(unittest.TestCase):
                                    ('M', 'ERROR: something else', 'ambiguous')):
             with self.subTest(kind):
                 self.videos[code] = answer
-                self.assertEqual(self.prepare(f'reel/{code}/'), ({'kind': kind}, [('video', code)]))
+                expected = {'kind': kind, **({'detail': answer} if isinstance(answer, str) else {})}
+                self.assertEqual(self.prepare(f'reel/{code}/'), (expected, [('video', code)]))
         self.assertFalse(self.root.exists())
 
     def test_share_link_to_a_carousel_uses_slides(self):
@@ -1084,11 +1089,11 @@ class SlideRoutingTests(unittest.TestCase):
         for code, answer, kind in (('E', 'HTTP Error 429', 'rate-limit'), ('F', 'network is unreachable', 'network')):
             with self.subTest(kind):
                 self.slides[code], self.videos[code] = REFUSAL, answer
-                self.assertEqual(self.prepare(f'p/{code}/')[0], {'kind': kind})
+                self.assertEqual(self.prepare(f'p/{code}/')[0], {'kind': kind, 'detail': answer})
 
     def test_login_from_a_post_known_to_be_a_video_is_unchanged(self):
         self.slides['A'], self.videos['A'] = {'outcome': 'video'}, LOGIN
-        self.assertEqual(self.prepare('p/A/')[0], {'kind': 'login'})
+        self.assertEqual(self.prepare('p/A/')[0], {'kind': 'login', 'detail': LOGIN})
         self.assertIsNone(self.folder('A'))
 
     def test_paths_that_blame_each_other_wait(self):

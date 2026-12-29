@@ -73,6 +73,7 @@ python -m venv .venv
 .venv/bin/python process.py --publish .work/review-bundle.json
 .venv/bin/python process.py --decide .work/decisions.json   # record choices on published notes
 .venv/bin/python process.py --known "code review"            # what has been decided, without quoted words
+.venv/bin/python process.py --open                           # open trials and choices never finished
 .venv/bin/python process.py --drop instagram-POST_ID         # give up on a waiting save
 
 .venv/bin/python process.py --preview --inbox /abs/inbox.md --notes /abs/notes   # queue only, no retrieval
