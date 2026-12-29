@@ -155,7 +155,7 @@ class DecisionTests(unittest.TestCase):
 
     def test_each_choice_sets_the_note_fields(self):
         for choice, review, reference in (('decline', 'skip', False), ('later', 'later', False),
-                                          ('reference', 'keep', True), ('trial', 'keep', False),
+                                          ('reference', 'keep', True),
                                           ('adopt', 'keep', False)):
             meta = self.publish(decision={'choice': choice, 'said': 'my words'})
             self.assertEqual((meta['review'], meta['reference_only'], meta['acted_on']), (review, reference, None))
@@ -367,13 +367,13 @@ class DecisionTests(unittest.TestCase):
         work.mkdir()
         (work / 'config.json').write_text(json.dumps({'vault': str(self.vault)}))
         request = work / 'decisions.json'
-        request.write_text(json.dumps({'decisions': [self.choice('trial')]}))
+        request.write_text(json.dumps({'decisions': [self.choice('adopt')]}))
         out = io.StringIO()
         with mock.patch.object(p, 'MediaAdapter', side_effect=AssertionError('no retrieval')), \
                 contextlib.redirect_stdout(out):
             self.assertEqual(p.main(['--decide', str(request), '--work-dir', str(work)]), 0)
         self.assertEqual(json.loads(out.getvalue()), {'mode': 'decided', 'decisions_recorded': 1})
-        self.assertEqual(self.meta()['decision']['choice'], 'trial')
+        self.assertEqual(self.meta()['decision']['choice'], 'adopt')
 
     def test_decide_is_exclusive_with_the_other_modes(self):
         for other in (['--publish', 'x.json'], ['--preview'], ['--reopen', SID]):

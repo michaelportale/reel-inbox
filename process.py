@@ -35,7 +35,8 @@ import threading
 import signal
 
 HEADER = 'Capture log — do not edit by hand; use source notes for decisions.'
-LOGIN_MESSAGE = 'The run stopped because two posts needed a login, which this tool does not use.'
+LOGIN_MESSAGE = ('The run stopped because two posts led to a login page, which this tool does not use. If the posts are '
+                 'public, the site may be limiting visitors for now, so run again later.')
 SLIDES_REFUSED_MESSAGE = ('Instagram refused the slide fetch. Add screenshots to the listed folder, '
                           'or check for a newer instaloader.')
 SLIDES_UNREADABLE_MESSAGE = 'The slides folder in the vault cannot be read. Check it in Finder.'
@@ -59,10 +60,13 @@ BUNDLE_KEYS = {'notes', 'items', 'trials', 'digest', 'digest_expected_sha256'}
 DECIDE_KEYS = {'decisions', 'items', 'trials'}
 ITEM_KEYS = {'name', 'link', 'job', 'finding', 'checked_on', 'source_id', 'decision'}
 NAME_LIMIT = 100
+DETAIL_LIMIT = 300
 KNOWN_LIMIT = 60
 # What opens a trial; a rerun is recognized by all of these being the same.
-TRIAL_FIELDS = ('question', 'job', 'items', 'limit_minutes', 'success', 'project', 'said')
-QUESTION_LIMIT, SUCCESS_LIMIT, RESULT_LIMIT = 200, 300, 500
+TRIAL_FIELDS = ('question', 'job', 'items', 'limit_minutes', 'success', 'project', 'next_step', 'due_on', 'said')
+QUESTION_LIMIT, SUCCESS_LIMIT, RESULT_LIMIT, STEP_LIMIT = 200, 300, 500, 200
+# Few and soon, so a trial is something the owner is doing rather than another list.
+TRIAL_DAYS, OPEN_TRIAL_LIMIT = 14, 2
 MEDIA_FIELDS = {'platform', 'media_kind', 'media_kind_evidence', 'media_kind_history', 'media_kind_conflicts'}
 MEDIA_KINDS = {'video', 'image', 'carousel', 'mixed', 'page', 'unknown'}
 PLATFORMS = {'instagram', 'tiktok', 'github', 'web'}
@@ -114,10 +118,12 @@ RULES = {
                        stops='now', takes_turn=False),
     'network': rule('The network could not be reached, so the run stopped. Check the connection and run again.',
                     stops='now', takes_turn=False),
-    'login': rule('This post needs a login, which this tool does not use. For an Instagram post you can open, make '
+    'login': rule('The site sent this post to its login page, which this tool does not use. The post may need a login, '
+                  'or the site may be limiting visitors without one. For an Instagram post you can open, make '
                   'its slides folder as docs/setup.md describes and add screenshots. A run counts toward closing it '
                   'only if another post from the same site downloaded.', stops='second', closes='three-proven-runs'),
-    'ambiguous': rule('The site gave no clear reason for the failure, so it is tried again. A run counts toward '
+    'ambiguous': rule('The site gave no clear reason for the failure, so it is tried again. If several saves fail '
+                      'this way, check for a newer yt-dlp. A run counts toward '
                       'closing it only if another post from the same site downloaded.', closes='three-proven-runs'),
     'timeout': rule('The request or the processing took too long. Run again.'),
     'unsupported-url': rule("This link is not a kind of post the tool can read, so save the post's own link. "
@@ -965,8 +971,8 @@ def fetch_slides(code: str, directory: Path) -> dict:
         return {'outcome': 'post-unavailable'}
     except instaloader.PostChangedException:
         return {'outcome': 'identity-conflict'}
-    except Exception:
-        return {'outcome': 'carousel-fetch-unavailable'}
+    except Exception as exc:
+        return with_detail({'outcome': 'carousel-fetch-unavailable'}, f'{type(exc).__name__}: {exc}')
     finally:
         requests.Session.request = original
 
@@ -1150,6 +1156,9 @@ def apply_result(entry: dict, result: dict, run_id: str) -> dict:
     if entry['retry_after']:
         timestamp(entry['retry_after'])
     entry['temporary_reason'] = kind
+    entry.pop('error_detail', None)
+    if result.get('detail'):
+        entry['error_detail'] = result['detail']
     if kind in {'ready', 'partial'}:
         entry.update(outcome=kind, blocked_reason=None, assets=result.get('assets', {}),
                      ambiguous_failures=0, last_counted_run_id=None, temporary_reason=None,
@@ -1225,6 +1234,7 @@ def reopen_sources(cache: dict, source_ids: set[str], *, reason: str | None = No
                      last_counted_run_id=None, retry_after=None, temporary_reason=reason,
                      processed=False, refresh_requested=True, assets={})
         entry.pop('last_attempt_at', None)
+        entry.pop('error_detail', None)
         # Retain attempted priority and note path, even for an explicitly reopened item.
         save_entry(cache, entry)
 
@@ -1716,10 +1726,16 @@ def trial_fields(raw: dict) -> dict:
     project = one_line(raw.get('project'), 'A trial project', NAME_LIMIT)
     if '/' in project or '\\' in project or project.startswith(('~', '.')):
         raise InputError('A trial project is a name, never a path.')
+    # Trials opened before these two fields existed lack them, so only opening a new one insists on them.
+    plan = {}
+    if raw.get('next_step') is not None:
+        plan['next_step'] = one_line(raw['next_step'], 'A trial next_step', STEP_LIMIT)
+    if raw.get('due_on') is not None:
+        plan['due_on'] = real_day(raw['due_on'])
     return {'question': one_line(raw.get('question'), 'A trial question', QUESTION_LIMIT),
             'job': one_line(raw.get('job'), 'A trial job', NAME_LIMIT), 'items': list(items),
             'limit_minutes': minutes, 'success': one_line(raw.get('success'), 'A trial success test', SUCCESS_LIMIT),
-            'project': project, 'said': owners_words(raw.get('said'), 'A trial')}
+            'project': project, **plan, 'said': owners_words(raw.get('said'), 'A trial')}
 
 
 def closing_fields(raw: dict, items: list[str]) -> dict:
@@ -1892,7 +1908,7 @@ def merge_items(ledger: dict, items: list[dict], now: datetime) -> dict:
 def find_trial(trials: dict, fields: dict) -> str | None:
     """The id of a stored trial that was opened with exactly these fields."""
     return next((trial_id for trial_id, trial in trials.items()
-                 if all(trial[key] == fields[key] for key in TRIAL_FIELDS)), None)
+                 if all(trial.get(key) == fields.get(key) for key in TRIAL_FIELDS)), None)
 
 
 def open_trial(ledger: dict, raw: dict, now: datetime) -> None:
@@ -1900,6 +1916,16 @@ def open_trial(ledger: dict, raw: dict, now: datetime) -> None:
     fields, trials = trial_fields(raw), ledger['trials']
     if find_trial(trials, fields):
         return  # A rerun, perhaps after midnight or after the trial was closed.
+    for field in ('next_step', 'due_on'):
+        if field not in fields:
+            raise InputError(f'A new trial needs {field}: the first thing to do, and the day it ends.')
+    day = local_day(now)
+    if not day <= fields['due_on'] <= local_day(now + timedelta(days=TRIAL_DAYS)):
+        raise InputError(f'A trial due_on must be a date from today to {TRIAL_DAYS} days from now. If this file was '
+                         'stopped part way on an earlier day, agree a new date and run it again.')
+    running = [trial['question'] for trial in trials.values() if trial['state'] == 'open']
+    if len(running) >= OPEN_TRIAL_LIMIT:
+        raise InputError(f'Only {OPEN_TRIAL_LIMIT} trials can be open at once. Close one first: ' + ' / '.join(running))
     for key in fields['items']:
         if key not in ledger['items']:
             raise InputError(f'No ledger item {key}; use the key that --known prints. '
@@ -1909,7 +1935,6 @@ def open_trial(ledger: dict, raw: dict, now: datetime) -> None:
     slug = re.sub(r'[^\w+#]+', '-', fields['question'].casefold()).strip('-')
     if not slug:
         raise InputError('A trial question needs letters or numbers.')
-    day = local_day(now)
     if (trial_id := f'{day}-{slug}') in trials:
         raise InputError(f'{trial_id} is already recorded with different fields.')
     trials[trial_id] = {**fields, 'state': 'open', 'opened_on': day}
@@ -1947,6 +1972,8 @@ def trial_brief(trial_id: str, ledger: dict) -> str:
     return '\n'.join([f'Question: {trial["question"]}', 'Tools:',
                       *(f'- {row["name"]}: {row["link"]}' if row['link'] else f'- {row["name"]}' for row in tools),
                       f'Time limit: {trial["limit_minutes"]} minutes', f'Success test: {trial["success"]}',
+                      *([f'First step: {trial["next_step"]}'] if trial.get('next_step') else []),
+                      *([f'Finish by: {trial["due_on"]}'] if trial.get('due_on') else []),
                       'Ask before installing anything.'])
 
 
@@ -1955,9 +1982,97 @@ def open_trials(ledger: dict, now: datetime) -> list[dict]:
     today = date.fromisoformat(local_day(now))
     return [{'id': trial_id, 'question': trial['question'],
              'days_open': (today - date.fromisoformat(trial['opened_on'])).days,
+             'next_step': trial.get('next_step'), 'due_on': trial.get('due_on'),
+             'overdue': bool(trial.get('due_on')) and trial['due_on'] < today.isoformat(),
              # The names let the agent ask about the tools; the keys are what a winner is given as.
              'items': [{'key': key, 'name': ledger['items'][key]['name']} for key in trial['items']]}
             for trial_id, trial in ledger['trials'].items() if trial['state'] == 'open']
+
+
+def trial_progress(key: str, decided_on: str, ledger: dict) -> str | None:
+    """Whether this choice to try a tool has a trial: 'open', 'ended', or None. Trials closed before it do not count."""
+    states = [trial['state'] for trial in ledger['trials'].values()
+              if key in trial['items'] and (trial['state'] == 'open' or trial['closed_on'] >= decided_on)]
+    return 'open' if 'open' in states else 'ended' if states else None
+
+
+def check_new_trial_choices(before: dict, after: dict, note_decisions: dict) -> None:
+    """Refuse a new choice to try something that comes without a trial, because nothing would bring it back.
+
+    Choices recorded before this rule, and things the owner has already tried, are left alone.
+    """
+    def untried(key, decision):
+        return not decision.get('used_on') and trial_progress(key, decision['decided_on'], after) is None
+
+    missing = []
+    for key, row in after['items'].items():
+        old = before['items'].get(key) or before['items'].get(item_key(row['name'], None)) or {}
+        if row['decision'] and row['decision']['choice'] == 'trial' and row['decision'] != old.get('decision'):
+            if untried(key, row['decision']):
+                missing.append(row['name'])
+    for sid, decision in note_decisions.items():
+        if decision['choice'] == 'trial' and not decision.get('used_on') and all(untried(key, decision) for key, row in after['items'].items()
+                                                 if sid in row['sources']):
+            missing.append(sid)
+    if missing:
+        raise InputError(f'{", ".join(missing)}: to choose trial, open a trial of the tool in the same file, with a '
+                         'next_step and a due_on. Otherwise choose later.')
+
+
+def open_items(documents: dict, ledger: dict, now: datetime) -> list[dict]:
+    """Choices the owner has not finished, without their words. Tools from no saved post go last.
+
+    Open trials are listed by open_trials instead.
+    """
+    from datetime import date
+    today = date.fromisoformat(local_day(now))
+    saved = {sid: document['metadata']['saved_at'] for sid, (_, document) in documents.items()}
+
+    def listed(name, reason, since, saved_at, **identity):
+        return {'name': name, **identity, 'reason': reason, 'since': since,
+                'days': max(0, (today - date.fromisoformat(since)).days), 'saved_at': saved_at}
+
+    rows, covered = [], set()
+    for key, row in ledger['items'].items():
+        decision = row['decision']
+        if not decision or decision['choice'] not in ('later', 'trial'):
+            continue
+        covered.update((sid, decision['choice']) for sid in row['sources'])
+        reason = 'later'
+        if decision['choice'] == 'trial':
+            progress = trial_progress(key, decision['decided_on'], ledger)
+            if progress == 'open':
+                continue
+            reason = 'trial-ended' if progress or decision.get('used_on') else 'trial-not-opened'
+        dates = [saved[sid] for sid in row['sources'] if sid in saved]
+        rows.append(listed(row['name'], reason, decision['decided_on'],
+                           max(dates, key=timestamp) if dates else None, key=key))
+    for sid, (path, document) in documents.items():
+        note = document['metadata']
+        if note['status'] == 'blocked':
+            continue
+        decision = note.get('decision') or {}
+        choice = decision.get('choice') or {'new': 'undecided', 'keep': 'adopt'}.get(note['review'], note['review'])
+        tools = [row for row in ledger['items'].values() if sid in row['sources']]
+        settled = tools and choice in ('undecided', 'later', 'trial') and all(row['decision'] for row in tools)
+        if (sid, choice) in covered or settled:
+            continue  # The tools from this post already say it.
+        if choice == 'trial':
+            progress = {trial_progress(key, decision['decided_on'], ledger)
+                        for key, row in ledger['items'].items() if sid in row['sources']}
+            reason = (None if 'open' in progress else
+                      'trial-ended' if 'ended' in progress or note.get('acted_on') else 'trial-not-opened')
+        elif choice == 'adopt':
+            adopted = [row['decision'] for row in tools if row['decision'] and row['decision']['choice'] == 'adopt']
+            used = adopted and all(tool_decision.get('used_on') for tool_decision in adopted)
+            reason = 'kept-unused' if kept_pending(note) and not used else None
+        else:
+            reason = choice if choice in ('later', 'undecided') else None
+        if reason:
+            heading = re.search(r'^# ([^\n]+)', document['body'], re.M)
+            since = decision.get('decided_on') or local_day(timestamp(note.get('first_published_at') or note['processed_at']))
+            rows.append(listed(heading[1] if heading else path.stem, reason, since, note['saved_at'], source_id=sid))
+    return sorted(rows, key=lambda row: (row['saved_at'] is None, -row['days']))
 
 
 def known_jobs(ledger: dict) -> list[str]:
@@ -2252,11 +2367,15 @@ def run_lock(path: Path):
 def classify_retrieval_error(message: str) -> dict:
     """Extractor wording is not proof of removal/private status or usable login."""
     lower = message.lower()
-    if '429' in lower or 'rate-limit' in lower or 'too many requests' in lower:
+    # Post IDs can contain 429, so only the status counts.
+    if 'http error 429' in lower or 'too many requests' in lower:
         return {'kind': 'rate-limit'}
     if any(s in lower for s in ('redirected to the login page', 'login required', 'log in to access',
                                'only available for registered users')):
         return {'kind': 'login'}
+    # Checked after login, because a redirect to the login page also mentions a rate limit without proving one.
+    if 'rate-limit' in lower:
+        return {'kind': 'rate-limit'}
     if 'timed out' in lower or 'timeout' in lower:
         return {'kind': 'timeout'}
     if any(s in lower for s in ('name or service not known', 'nodename nor servname',
@@ -2267,6 +2386,22 @@ def classify_retrieval_error(message: str) -> dict:
         return {'kind': 'blocked', 'blocked_reason': 'not-video',
                 'evidence': 'Instagram extractor received post metadata and reported no video in this post.'}
     return {'kind': 'ambiguous'}  # Public access cannot establish usable authenticated login.
+
+
+def error_detail(text: str | None) -> str | None:
+    """The last error line, safe to keep: no link queries or logins and no home-folder path."""
+    lines = [line.strip() for line in (text or '').splitlines() if line.strip()]
+    line = next((line for line in reversed(lines) if line.startswith('ERROR')), lines[-1] if lines else None)
+    if line is None:
+        return None
+    line = re.sub(r'(https?://)(?:[^\s/?#]*@)?([^\s?#]*)\S*', r'\1\2', line)
+    line = re.sub(r'(/[^\s?#]*)\?\S+', r'\1', line)  # Some errors quote only the path and query.
+    return line.replace(str(Path.home()), '~')[:DETAIL_LIMIT]
+
+
+def with_detail(failure: dict, text: str | None) -> dict:
+    detail = error_detail(text)
+    return {**failure, 'detail': detail} if detail else failure
 
 
 def classify_metadata(info: dict) -> dict | None:
@@ -2621,7 +2756,7 @@ class PublicInstagramAdapter:
         except subprocess.TimeoutExpired:
             return {'failure': {'kind': 'timeout'}}
         if result.returncode:
-            return {'failure': classify_retrieval_error(result.stderr)}
+            return {'failure': with_detail(classify_retrieval_error(result.stderr), result.stderr)}
         try:
             info = json.loads(result.stdout)
             if not isinstance(info, dict):
@@ -2751,7 +2886,7 @@ class PublicInstagramAdapter:
                                        text=True, timeout=180, deadline=self.deadline,
                                        directory=directory, media_limit=100 * 1024**2)
                 if download.returncode:
-                    return classify_retrieval_error(download.stderr)
+                    return with_detail(classify_retrieval_error(download.stderr), download.stderr)
                 check_source_budget(directory, media_limit=100 * 1024**2, deadline=self.deadline)
                 atomic_write(downloaded, json.dumps({'source_id': sid}))
             media = next((directory / f'media.{ext}' for ext in ('mp4', 'webm', 'mkv')
@@ -2800,7 +2935,7 @@ class PublicInstagramAdapter:
                                         env={**os.environ, 'HF_HUB_OFFLINE': '1'}, timeout=300,
                                         directory=directory, deadline=self.deadline)
                 if worker.returncode:
-                    return {'kind': 'local-transcription-error'}
+                    return with_detail({'kind': 'local-transcription-error'}, worker.stderr)
             elif not audio and not transcript_complete:
                 atomic_write(transcript, json.dumps({'text': '', 'segments': [], 'gap': 'No audio track.'}))
             check_source_budget(directory, deadline=self.deadline)
@@ -3000,7 +3135,8 @@ def waiting_saves(cache: dict, now: datetime) -> list[dict]:
     for entry in sorted(tried, key=lambda e: timestamp(e['saved_at'])):
         reason = entry.get('temporary_reason') or 'never-attempted'
         rows.append({'source_id': entry['source_id'], 'saved_at': entry['saved_at'],
-                     'days_waiting': days_waiting(entry, now), 'reason': reason, 'advice': rule_for(reason).advice})
+                     'days_waiting': days_waiting(entry, now), 'reason': reason, 'advice': rule_for(reason).advice,
+                     **({'detail': entry['error_detail']} if entry.get('error_detail') else {})})
     return rows
 
 
@@ -3087,10 +3223,11 @@ class InstagramSlideAdapter:
         if isinstance(outcome, str) and outcome in SLIDE_FAILURES:
             if outcome == 'carousel-fetch-unavailable':
                 self.refused.add(sid)
-            return {'kind': outcome}
+            detail = data.get('detail')
+            return with_detail({'kind': outcome}, detail if isinstance(detail, str) else None)
         # A crash or an unknown answer is our fault, not a refusal by Instagram.
         if outcome != 'fetched':
-            return {'kind': 'local-fetch-setup-error'}
+            return with_detail({'kind': 'local-fetch-setup-error'}, worker.stderr)
         if data.get('shortcode') != code:
             return {'kind': 'identity-conflict'}
         try:
@@ -3499,6 +3636,8 @@ class MediaAdapter:
         result = slides = self._attempt(self.slides.fetch, capture)
         skipped = slides['kind'] == 'carousel-fetch-skipped'
         refused = slides['kind'] == 'carousel-fetch-unavailable'
+        if refused:
+            unavailable = slides  # Keeps the error text that came with the refusal.
         # A broken or slow fetcher says nothing about the post, which may still be a working video.
         fetcher_failed = slides['kind'] in {'local-fetch-setup-error', 'timeout'}
         if post_link and (refused or skipped or fetcher_failed or slides['kind'] == 'video'):
@@ -3515,7 +3654,7 @@ class MediaAdapter:
         slides_failed = (slides['kind'] not in {'ready', 'partial', 'video', 'rate-limit', 'network',
                                                 'carousel-fetch-skipped'}
                          and not slides['kind'].startswith('local-'))
-        if result == unavailable or (slides_failed and result['kind'] not in {'ready', 'partial'}):
+        if result['kind'] == 'carousel-fetch-unavailable' or (slides_failed and result['kind'] not in {'ready', 'partial'}):
             self.slides.offer_folder(capture)
             result = type(result)(result, screenshots_wanted=True)  # Listed for the owner even if no folder could be made.
         return slide_result(result, asked=not skipped)
@@ -3586,16 +3725,17 @@ def payload_trials(payload: dict) -> list[dict]:
 
 
 def stage_items(vault: Path, items: list[dict], trials: list[dict], now: datetime,
-                note_ids: set) -> tuple[Callable[[], None], dict]:
+                note_ids: set, note_decisions: dict) -> tuple[Callable[[], None], dict]:
     """Check the ledger items and trials before any write.
 
     Returns the write to make once the notes are done, and what to report about it.
     """
-    if not (items or trials):
+    if not (items or trials or any(decision['choice'] == 'trial' for decision in note_decisions.values())):
         return (lambda: None), {}
     path = vault / 'ledger.json'
     ledger, text = load_ledger(path)
     merged = apply_trials(merge_items(ledger, items, now), trials, now)
+    check_new_trial_choices(ledger, merged, note_decisions)
     ledger_text(merged)  # A ledger that could not be written must stop the run before any note is.
     for item in items:
         if item.get('source_id') is not None and item['source_id'] not in note_ids:
@@ -3640,7 +3780,7 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, wor
                 check_keys(item['decision'], DECISION_KEYS, 'decision')
             decisions[sid] = checked_decision(item['decision'], now)
     entries = entries_by_source(cache)
-    writes = {}
+    writes, new_decisions = {}, {}
     seen = set()
     for item in bundle.get('notes', []):
         sid = item['source_id']
@@ -3681,6 +3821,8 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, wor
         metadata['source_urls'] = list(dict.fromkeys(metadata.get('source_urls', [metadata['source_url']]) + entry['source_urls']))
         if sid in decisions:
             decisions[sid] = keep_stored(metadata.get('decision'), decisions[sid])
+            if decisions[sid] is not metadata.get('decision'):
+                new_decisions[sid] = decisions[sid]
             metadata = apply_decision(metadata, decisions[sid])
         text = render_note(metadata, item['title'], item, before)
         parse_note(text)
@@ -3689,7 +3831,7 @@ def publish_bundle(bundle: dict, vault: Path, cache: dict, now: datetime, *, wor
         elif not finished_write(before, text):
             raise conflict  # Anything but an interrupted run's own finished write stays a conflict.
     note_ids = seen | (read_notes(notes_dir).keys() if items else set())
-    commit_ledger, report = stage_items(vault, items, trials, now, note_ids)
+    commit_ledger, report = stage_items(vault, items, trials, now, note_ids, new_decisions)
     for sid, (path, before, after) in writes.items():
         safe_write_note(path, after, before, decision=decisions.get(sid))
     commit_ledger()
@@ -3715,7 +3857,7 @@ def record_decisions(payload: dict, vault: Path, now: datetime) -> dict:
         decisions.append(checked_decision(entry, now))
     notes_dir = vault / 'notes'
     documents = read_notes(notes_dir)
-    writes, seen = [], set()
+    writes, seen, new_decisions = [], set(), {}
     for entry, decision in zip(entries, decisions):
         sid = entry['source_id']
         if sid in seen:
@@ -3727,6 +3869,8 @@ def record_decisions(payload: dict, vault: Path, now: datetime) -> dict:
         if path.resolve().parent != notes_dir.resolve():
             raise ConflictError('Note destination is outside the configured notes directory.')
         decision = keep_stored(document['metadata'].get('decision'), decision)
+        if decision is not document['metadata'].get('decision'):
+            new_decisions[sid] = decision
         metadata = apply_decision(document['metadata'], decision)
         try:
             before = checked_existing(path, entry.get('expected_sha256'))
@@ -3737,7 +3881,7 @@ def record_decisions(payload: dict, vault: Path, now: datetime) -> dict:
         text = note_document(metadata, document['body'])
         parse_note(text)
         writes.append((path, text, before, decision))
-    commit_ledger, report = stage_items(vault, items, trials, now, set(documents))
+    commit_ledger, report = stage_items(vault, items, trials, now, set(documents), new_decisions)
     for path, text, before, decision in writes:
         safe_write_note(path, text, before, decision=decision)
     commit_ledger()
@@ -3756,6 +3900,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--publish', type=Path, help='Publish an agent-reviewed JSON bundle with note preconditions.')
     parser.add_argument('--decide', type=Path, help="Record the owner's decisions on published notes from a JSON file.")
     parser.add_argument('--known', metavar='TEXT', help='Print ledger rows that TEXT names, or whose job it is. Read only.')
+    parser.add_argument('--open', action='store_true', help='List open trials and unfinished choices. Read only.')
     parser.add_argument('--transcribe', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--fetch-slides', metavar='CODE', help=argparse.SUPPRESS)
     parser.add_argument('--model', type=Path, help=argparse.SUPPRESS)
@@ -3767,12 +3912,12 @@ def main(argv: list[str] | None = None) -> int:
     # An empty code is still a request for the worker, not for a full run.
     fetching = args.fetch_slides is not None
     asking = args.known is not None
-    if sum(bool(mode) for mode in (args.preview, args.publish, args.decide, asking, args.transcribe, fetching)) > 1:
-        parser.error('--preview, --publish, --decide, --known, --transcribe and --fetch-slides are mutually exclusive.')
-    if args.drop and (args.reopen or any((args.preview, args.publish, args.decide, asking, args.transcribe, fetching))):
+    if sum(bool(mode) for mode in (args.preview, args.publish, args.decide, asking, args.open, args.transcribe, fetching)) > 1:
+        parser.error('--preview, --publish, --decide, --known, --open, --transcribe and --fetch-slides are mutually exclusive.')
+    if args.drop and (args.reopen or any((args.preview, args.publish, args.decide, asking, args.open, args.transcribe, fetching))):
         parser.error('--drop cannot be combined with another mode or --reopen.')
-    if args.reopen and (args.decide or asking):
-        parser.error(f"{'--decide' if args.decide else '--known'} cannot be combined with --reopen.")
+    if args.reopen and (args.decide or asking or args.open):
+        parser.error(f"{'--decide' if args.decide else '--known' if asking else '--open'} cannot be combined with --reopen.")
     if args.preview and (not args.inbox or not args.notes):
         parser.error('--preview requires --inbox and --notes; no vault path is assumed.')
     try:
@@ -3800,7 +3945,7 @@ def main(argv: list[str] | None = None) -> int:
             config = json.loads(config_path.read_text())
             # Recording, looking up or dropping transcribes nothing, so it needs no model.
             vault = Path(config['vault'])
-            model = None if args.decide or asking or args.drop else Path(config['model'])
+            model = None if args.decide or asking or args.open or args.drop else Path(config['model'])
             provider = config.get('agent_provider')
             if provider is not None and (not isinstance(provider, str) or not provider.strip()):
                 raise InputError('agent_provider must be a nonempty name, or omitted.')
@@ -3819,6 +3964,14 @@ def main(argv: list[str] | None = None) -> int:
                 ledger = read_ledger(vault / 'ledger.json')
                 print(json.dumps({'mode': 'known', 'items': shared_rows(args.known, ledger),
                                   'jobs': known_jobs(ledger)}, indent=2, ensure_ascii=False))
+                return 0
+            if args.open:
+                ledger, now = read_ledger(vault / 'ledger.json'), datetime.now(timezone.utc)
+                if not (vault / 'notes').is_dir():
+                    raise InputError('Notes directory unavailable; verify vault mapping and sync.')
+                print(json.dumps({'mode': 'open', 'open_trials': open_trials(ledger, now),
+                                  'open_items': open_items(read_notes(vault / 'notes'), ledger, now)},
+                                 indent=2, ensure_ascii=False))
                 return 0
             args.inbox, args.notes = vault / 'inbox.md', vault / 'notes'
             read_snapshot(args.inbox)  # Do not create lookalike vaults on sync failure.
@@ -3910,7 +4063,8 @@ def main(argv: list[str] | None = None) -> int:
                     if attempt['source_id'] in unavailable:
                         attempt.pop('assets', None)
             if ledger is not None:
-                batch.update(open_trials=open_trials(ledger, now), jobs=known_jobs(ledger))
+                batch.update(open_trials=open_trials(ledger, now), jobs=known_jobs(ledger),
+                             open_items=open_items(read_notes(args.notes), ledger, now))
             manifest = {**batch, 'mode': 'preview-no-retrieval' if args.preview else 'prepared-evidence', 'run_id': run_id,
                         'capture_format': 'ISO timestamp | original URL | optional context (legacy tabs accepted)',
                         'selected': selected,
